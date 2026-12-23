@@ -26,7 +26,12 @@ correspondant :
    entité, appareil et pièce, puis ne garde que les entités qui passent
    aussi les filtres de la règle (domaine, motifs, pièces, étiquettes,
    appareils). Les entités désactivées, et celles sans état, sont écartées :
-   elles ne pourraient que faire échouer la vérification.
+   elles ne pourraient que faire échouer la vérification. Comme dans Home
+   Assistant lui-même, cibler un appareil, une pièce ou un étage laisse de
+   côté les entités masquées et celles de configuration ou de diagnostic
+   (une sécurité enfant, une LED d'état), et une entité placée dans sa
+   propre pièce ne suit plus celle de son appareil. `entity_id: all`
+   désigne toutes les entités du domaine appelé.
 2. **Calcule ce qui est attendu** — l'état impliqué par le service, et les
    attributs réellement transmis dans l'appel. Ce calcul est fait de façon
    synchrone, dans le callback de l'événement : un `toggle` est donc jugé
@@ -46,7 +51,8 @@ correspondant :
    - **Mode Mouvement** (`wait_for_change`, activé par défaut pour les
      volets) : au lieu de comparer un instantané après un délai fixe,
      attend jusqu'à `change_timeout` secondes que `change_attribute`
-     commence réellement à changer. Si ce n'est pas le cas, c'est
+     commence réellement à changer (une entité qui devient indisponible
+     n'est pas un changement). Si ce n'est pas le cas, c'est
      l'échec — la commande est réémise et l'attente repart, jusqu'à
      `retries` fois. `retry_delay` n'est pas utilisé dans ce mode ; au
      pire : `(retries + 1) × change_timeout`. Si l'entité n'a jamais
@@ -119,19 +125,23 @@ commande qu'elle devait rattraper n'est pas rejouée ensuite. Plusieurs
 règles qui correspondent au même appel s'exécutent indépendamment.
 
 Une commande qui fixe l'état de l'entité — `turn_on`, `turn_off`,
-`toggle`, `open_cover`, `lock`... — annule les vérifications de **toutes**
-les règles qui surveillent cette entité, pas seulement de celles qui
+`toggle`, `open_cover`, `lock`... — ou qui arrête ou repositionne un volet
+ou une vanne (`stop_cover`, `set_cover_position`, `stop_valve`,
+`set_valve_position`) annule les vérifications de **toutes** les règles qui
+surveillent cette entité, pas seulement de celles qui
 surveillent ce service : une règle limitée à `light.turn_on` abandonne sa
 vérification quand la lampe est éteinte, au lieu de la signaler en échec
 et de la rallumer. Un appel qui ne fait qu'ajuster l'entité
-(`set_temperature`, `set_cover_position`...) n'annule que les vérifications
+(`set_temperature`, `set_humidity`...) n'annule que les vérifications
 des règles qui le surveillent.
 
 ### Protection anti-boucle
 
 Chaque commande réémise par Action Control (relance, action d'escalade
 elle-même, ou rejeu après escalade) porte un `Context` Home Assistant
-propre, créé pour l'occasion et mémorisé en interne pendant 120 secondes.
+propre, créé pour l'occasion et mémorisé en interne pendant 120 secondes —
+et, pour l'action d'escalade, pendant toute son exécution plus 120
+secondes : elle peut donc contenir de longues attentes.
 Le déclencheur reconnaît et ignore tout événement `call_service` portant
 un de ces contextes auto-émis *avant* tout traitement — c'est ce qui
 empêche une relance de se re-déclencher elle-même ou une autre règle, sans
@@ -375,7 +385,7 @@ entité.
 | `vacuum.stop` | `idle` |
 | `vacuum.return_to_base` | `returning` ou `docked` |
 | `media_player.turn_on` | `on`, `idle`, `playing`, `paused` ou `buffering` (volontairement permissif : un lecteur peut passer directement de « en train de s'allumer » à n'importe lequel de ces états) |
-| `media_player.turn_off` | `off` |
+| `media_player.turn_off` | `off` ou `standby` |
 | `media_player.media_play` | `playing` ou `buffering` |
 | `media_player.media_pause` | `paused` |
 | `media_player.media_stop` | `idle` |
@@ -479,6 +489,12 @@ une lampe éteinte n'a pas de luminosité à comparer.
 
 - Nombres : correspondance si `|attendu − réel| ≤ tolérance` (tolérance
   `0` si rien n'est configuré).
+- Un nombre écrit en texte dans l'appel (`brightness: "200"`) est comparé
+  comme un nombre.
+- Le `percentage` d'un ventilateur correspond aussi à la vitesse juste
+  au-dessous ou juste au-dessus de la demande quand il n'a pas cette
+  vitesse : 50 % envoyé à un ventilateur à trois vitesses donne 33 ou 66
+  selon l'intégration (`percentage_step` indique les vitesses possibles).
 - Listes/tuples (`rgb_color`, `hs_color`...) : comparés élément par
   élément avec la même tolérance ; deux longueurs différentes ne
   correspondent jamais.
@@ -781,9 +797,9 @@ par exemple de descendre sous une luminosité minimale.
 - **Modifier une règle recharge l'intégration**, ce qui annule les
   vérifications en cours et remet les capteurs sur `idle`.
 - **Une action de secours déjà en cours n'est pas interrompue** par une
-  commande plus récente sur la même entité : elle va à son terme, et ce
-  n'est qu'ensuite que la nouvelle vérification obtient son créneau (règle,
-  entité). L'ancienne commande n'est pas rejouée après elle.
+  commande plus récente sur la même entité : elle va à son terme en
+  arrière-plan pendant que la nouvelle commande est vérifiée. L'ancienne
+  commande n'est pas rejouée après elle.
 - **Seules les commandes passant par un appel de service sont vues.** Un
   appui sur un interrupteur physique, ou une télécommande liée directement
   à l'ampoule, sont invisibles : l'entité bouge, la vérification n'en sait

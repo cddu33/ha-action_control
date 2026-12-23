@@ -108,3 +108,34 @@ async def test_retry_counts_of_deleted_rules_are_dropped_on_load(hass):
     await reloaded.async_setup()
     assert reloaded.retry_counts == {}
     await reloaded.async_unload()
+
+
+async def test_unload_saves_what_was_still_waiting_to_be(hass, hass_storage):
+    """A rule edit reloads the entry, sooner than the delayed save."""
+    entry = make_entry(make_cover_rule())
+    entry.add_to_hass(hass)
+    engine = ActionControlEngine(hass, entry)
+    await engine.async_setup()
+    rule_id = next(iter(engine.rules))
+    engine.arm_escalation_cooldown(rule_id, 300)
+    engine.count_retry(rule_id, "cover.volet_salon")
+    await engine.async_unload()
+
+    reloaded = ActionControlEngine(hass, entry)
+    await reloaded.async_setup()
+    assert not reloaded.escalation_ready(rule_id)
+    assert reloaded.retry_counts == {rule_id: {"cover.volet_salon": 1}}
+    await reloaded.async_unload()
+
+
+async def test_stale_target_issue_goes_away_with_its_rule(hass):
+    rule = make_light_rule(area_ids=["deleted_area"])
+    entry = make_entry(rule)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    issue_id = f"stale_target_{rule.rule_id}"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "rules": {}})
+    await hass.async_block_till_done()
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None

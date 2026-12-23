@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions match
 the published GitHub releases — which is what HACS offers users as an update.
 
+## [0.7.1]
+
+A review of the whole engine against Home Assistant's own behaviour.
+
+### Fixed
+- **A retry could command an entity the call never targeted.** Targeting an
+  area, floor, device or label now follows Home Assistant's own rules:
+  hidden entities and configuration/diagnostic ones are left out, and an
+  entity moved to another area no longer follows its device. Turning off
+  "the living room" used to end with the rule switching off a child lock
+  there, taken for a switch that had not responded. A label set on an area
+  is now followed too.
+- **A cover turning unavailable is no longer read as "started moving"** and
+  reported `ok`: losing the watched attribute is not a change.
+- **A cover that moves at once on a retry is seen.** The wait only began
+  after the command was re-issued, so a position reported immediately was
+  missed and reported as a failure.
+- **Movement mode no longer signals from a worker thread**, which blocked
+  the check forever with asyncio debug mode on.
+- **A recovery action longer than 120 seconds stays recognized as ours.**
+  Its later calls were taken for the user's and could trigger rules, even
+  the one that started it.
+- **Editing the Verification section of a movement rule** straight from the
+  menu showed the delay-mode fields.
+- **Stopping or repositioning a cover or valve cancels the checks in
+  progress of every rule** on it: a rule limited to `close_cover` used to
+  close again a cover stopped by hand.
+- `entity_id: all` and comma-separated entity ids are watched.
+- Numbers written as text (`brightness: "200"`) no longer always fail.
+- A fan percentage between two of the fan's speeds accepts either of them.
+- `media_player.turn_off` accepts `standby`.
+- Escalation cooldowns and retry counts of the last few seconds survive a
+  reload of the integration (any rule edit).
+- The "stale target" repair issue goes away with its rule.
+- `updated_at` is updated when a rule is edited.
+
+### Tests
+- `habluetooth` is pinned: a fresh install pulled a release the test
+  fixtures do not work with.
+
 ## [0.7.0]
 
 ### Added

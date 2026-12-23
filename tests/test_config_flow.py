@@ -15,6 +15,7 @@ from custom_components.action_control.const import (
     OPT_GLOBAL,
     OPT_RULES,
 )
+from tests.conftest import make_cover_rule, make_entry
 
 
 async def test_single_instance_enforced(hass):
@@ -604,3 +605,26 @@ async def test_nothing_is_written_until_the_rule_is_saved(hass):
 
     assert result["step_id"] == "rule_menu"
     assert entry.options[OPT_RULES] == {}
+
+
+async def test_editing_the_verification_of_a_movement_rule_keeps_its_mode(hass):
+    """The stored rule has no verification_mode, only wait_for_change."""
+    rule = make_cover_rule(updated_at="2020-01-01T00:00:00+00:00")
+    entry = make_entry(rule)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+
+    result = await _edit_rule(hass, entry, rule.rule_id)
+    result = await _pick_section(hass, result, "rule_verify")
+    fields = {str(key) for key in result["data_schema"].schema}
+    assert {"change_attribute", "change_timeout"} <= fields
+    assert "check_delay" not in fields
+
+    result = await _submit(hass, result, {"change_timeout": 60})
+    await _save_rule(hass, result)
+    stored = entry.options[OPT_RULES][rule.rule_id]
+    assert stored["change_timeout"] == 60
+    assert stored["change_attribute"] == "current_position"
+    assert stored["wait_for_change"] is True
+    assert stored["updated_at"] > rule.updated_at
+    assert stored["created_at"] == rule.created_at

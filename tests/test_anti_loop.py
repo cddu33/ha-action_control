@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from homeassistant.const import EVENT_CALL_SERVICE
 from homeassistant.core import Context, Event
+from pytest_homeassistant_custom_component.common import async_mock_service
 
+from custom_components.action_control.const import DATA_ENGINE, DOMAIN
 from custom_components.action_control.context_registry import SelfIssuedContexts
 from custom_components.action_control.coordinator import ActionControlEngine
-from tests.conftest import make_light_rule
+from tests.conftest import make_entry, make_light_rule
 
 
 def test_self_issued_context_is_recognized():
@@ -103,3 +105,46 @@ async def test_user_issued_event_does_spawn_a_task(hass, monkeypatch):
     await hass.async_block_till_done()
 
     assert dispatched, "a non-self-issued event should trigger rule dispatch"
+
+
+def test_held_context_outlives_the_ttl_until_released():
+    registry = SelfIssuedContexts(ttl=0)
+    with registry.hold() as ctx:
+        assert registry.is_self_issued(ctx.id)
+    assert not registry.is_self_issued(ctx.id)
+
+    registry = SelfIssuedContexts(ttl=60)
+    with registry.hold() as ctx:
+        pass
+    assert registry.is_self_issued(ctx.id)
+
+
+async def test_recovery_action_longer_than_the_ttl_is_not_watched(hass):
+    rule = make_light_rule(
+        domains=["light", "switch"],
+        services=[],
+        retries=0,
+        notify_persistent=False,
+        escalation_enabled=True,
+        escalation_replay_delay=0,
+        escalation_action=[
+            {"delay": {"milliseconds": 100}},
+            {"action": "switch.turn_on", "target": {"entity_id": "switch.gateway"}},
+        ],
+    )
+    entry = make_entry(rule)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    engine = hass.data[DOMAIN][entry.entry_id][DATA_ENGINE]
+    engine.contexts._ttl = 0.02
+    hass.states.async_set("light.a", "off")
+    hass.states.async_set("switch.gateway", "off")
+    gateway_calls = async_mock_service(hass, "switch", "turn_on")
+    async_mock_service(hass, "light", "turn_on")
+
+    await hass.services.async_call("light", "turn_on", {"entity_id": "light.a"}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert len(gateway_calls) == 1
+    assert engine.rule_status[rule.rule_id].entity_id == "light.a"
+    assert (rule.rule_id, "switch.gateway") not in engine._run_tokens

@@ -11,6 +11,8 @@ original hand-written automations relied on.
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from homeassistant.core import Context
 
@@ -30,6 +32,16 @@ class SelfIssuedContexts:
         self._expiry[ctx.id] = time.monotonic() + self._ttl
         self._prune()
         return ctx
+
+    @contextmanager
+    def hold(self) -> Iterator[Context]:
+        """A context remembered for the whole block, then for the usual TTL."""
+        ctx = self.new_context()
+        self._expiry[ctx.id] = float("inf")
+        try:
+            yield ctx
+        finally:
+            self._expiry[ctx.id] = time.monotonic() + self._ttl
 
     def is_self_issued(self, context_id: str | None) -> bool:
         """Return True if this context id was created by ``new_context``."""

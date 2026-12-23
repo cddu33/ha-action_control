@@ -20,7 +20,7 @@ class RuleStatus(StrEnum):
     FAILED = c.STATUS_FAILED
 
 
-def _now_iso() -> str:
+def now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
@@ -79,8 +79,8 @@ class Rule:
     # retries for that entity -- not only on the final failure.
     notify_retry: bool = c.DEFAULT_NOTIFY_RETRY
 
-    created_at: str = field(default_factory=_now_iso)
-    updated_at: str = field(default_factory=_now_iso)
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
 
     def to_dict(self) -> dict[str, Any]:
         """Dict keys match field names 1:1 (see const.py)."""

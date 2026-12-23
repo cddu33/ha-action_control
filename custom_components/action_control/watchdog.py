@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.core import Event, HomeAssistant, State
+from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.script import Script, async_validate_actions_config
 
@@ -77,16 +77,29 @@ def _attribute_is_tracked(state: State | None, attribute: str) -> bool:
 async def _wait_for_attribute_change(
     hass: HomeAssistant, entity_id: str, attribute: str, baseline: Any, timeout: float
 ) -> bool:
-    """Wait until `attribute` differs from `baseline`. Return False on timeout."""
+    """Wait until `attribute` differs from `baseline`. Return False on timeout.
+
+    The attribute going away is not a change: an entity turning unavailable
+    loses all of them, and that is a failure rather than a movement.
+    """
     changed = asyncio.Event()
 
+    def _has_changed(state: State | None) -> bool:
+        value = state.attributes.get(attribute) if state is not None else None
+        return value is not None and value != baseline
+
+    # Without @callback Home Assistant runs this in a worker thread, from
+    # where an asyncio.Event must not be set.
+    @callback
     def _on_change(event: Event) -> None:
-        new_state: State | None = event.data.get("new_state")
-        if new_state is not None and new_state.attributes.get(attribute) != baseline:
+        if _has_changed(event.data.get("new_state")):
             changed.set()
 
     unsub = async_track_state_change_event(hass, [entity_id], _on_change)
     try:
+        # A retry can move the entity before this starts listening.
+        if _has_changed(hass.states.get(entity_id)):
+            return True
         await asyncio.wait_for(changed.wait(), timeout=timeout)
         return True
     except TimeoutError:
@@ -169,7 +182,11 @@ async def _run_escalation(
     async def _run() -> None:
         validated = await async_validate_actions_config(hass, rule.escalation_action)
         script = Script(hass, validated, f"{DOMAIN}_{rule.rule_id}_escalation", DOMAIN)
-        await script.async_run(context=engine.contexts.new_context())
+        # Held for as long as the action runs: one that waits several minutes
+        # before switching a gateway back on must not have that call taken for
+        # the user's.
+        with engine.contexts.hold() as ctx:
+            await script.async_run(context=ctx)
 
     # Shielded: a newer command cancels the run that started the recovery
     # action, but stopping that action halfway -- a gateway switched off and

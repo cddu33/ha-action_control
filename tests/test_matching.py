@@ -1,6 +1,8 @@
 """Tests for target resolution and rule-matching filters."""
 from __future__ import annotations
 
+import pytest
+from homeassistant.const import EntityCategory
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -254,3 +256,61 @@ async def test_entity_matches_rule_exclude_by_device(hass):
     rule = Rule(name="r", domains=["switch"], device_id_exclude=[excluded.id])
     assert not matching.entity_matches_rule(hass, rule, entries["excluded"].entity_id)
     assert matching.entity_matches_rule(hass, rule, entries["kept"].entity_id)
+
+
+def _registry_switch(hass, unique_id: str, **kwargs) -> tuple[str, ar.AreaEntry, dr.DeviceEntry]:
+    """A switch on a device that sits in the living room."""
+    area = ar.async_get(hass).async_get_or_create("Living room")
+    device = _make_device(hass)
+    dr.async_get(hass).async_update_device(device.id, area_id=area.id)
+    entry = er.async_get(hass).async_get_or_create(
+        "switch", "test", unique_id, device_id=device.id, **kwargs
+    )
+    return entry.entity_id, area, device
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"entity_category": EntityCategory.CONFIG},
+        {"entity_category": EntityCategory.DIAGNOSTIC},
+        {"hidden_by": er.RegistryEntryHider.USER},
+    ],
+)
+async def test_indirect_targets_leave_out_what_home_assistant_does(hass, kwargs):
+    entity_id, area, device = _registry_switch(hass, "lock", **kwargs)
+
+    assert matching.resolve_target_entities(hass, {"area_id": area.id}) == set()
+    assert matching.resolve_target_entities(hass, {"device_id": device.id}) == set()
+    # Named explicitly, it is a target like any other.
+    assert matching.resolve_target_entities(hass, {"entity_id": entity_id}) == {entity_id}
+
+
+async def test_entity_with_its_own_area_does_not_follow_its_device(hass):
+    entity_id, living, _ = _registry_switch(hass, "moved")
+    assert matching.resolve_target_entities(hass, {"area_id": living.id}) == {entity_id}
+
+    kitchen = ar.async_get(hass).async_get_or_create("Kitchen")
+    er.async_get(hass).async_update_entity(entity_id, area_id=kitchen.id)
+    assert matching.resolve_target_entities(hass, {"area_id": living.id}) == set()
+    assert matching.resolve_target_entities(hass, {"area_id": kitchen.id}) == {entity_id}
+
+
+async def test_label_set_on_an_area_reaches_its_entities(hass):
+    entity_id, area, _ = _registry_switch(hass, "labelled")
+    label = lr.async_get(hass).async_create("Night")
+    ar.async_get(hass).async_update(area.id, labels={label.label_id})
+    assert matching.resolve_target_entities(hass, {"label_id": label.label_id}) == {entity_id}
+
+
+async def test_entity_ids_are_read_as_home_assistant_does(hass):
+    hass.states.async_set("light.a", "on")
+    hass.states.async_set("switch.b", "on")
+
+    def resolve(entity_id):
+        return matching.resolve_target_entities(hass, {"entity_id": entity_id}, "light")
+
+    assert resolve("light.a, Light.B") == {"light.a", "light.b"}
+    assert resolve("all") == {"light.a"}
+    assert resolve(["all"]) == {"light.a"}
+    assert resolve("none") == set()

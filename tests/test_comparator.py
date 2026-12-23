@@ -346,10 +346,50 @@ def test_compute_expected_vacuum_services():
 
 def test_compute_expected_media_player_services():
     expected_state, _ = comparator.compute_expected("media_player", "turn_off", {}, [], None)
-    assert expected_state == frozenset({"off"})
+    assert expected_state == frozenset({"off", "standby"})
 
     expected_state, _ = comparator.compute_expected("media_player", "turn_on", {}, [], None)
     assert expected_state == frozenset({"on", "idle", "playing", "paused", "buffering"})
 
     expected_state, _ = comparator.compute_expected("media_player", "media_pause", {}, [], None)
     assert expected_state == frozenset({"paused"})
+
+
+def test_numbers_written_as_text_are_compared_as_numbers():
+    actual = _state("on", brightness=200, supported_color_modes=["brightness"])
+    expected = comparator.compute_expected(
+        "light", "turn_on", {"brightness": "200"}, ["brightness"], actual
+    )
+    assert comparator.compare(*expected, {"brightness": 5}, actual).ok
+    assert not comparator.compare("on", {"brightness": "100"}, {}, actual).ok
+    assert not comparator.compare("on", {"brightness": "bright"}, {}, actual).ok
+
+
+def test_color_temperature_written_as_text_is_clamped_to_the_light_range():
+    light = _state(
+        "on",
+        supported_color_modes=["color_temp"],
+        min_color_temp_kelvin=2200,
+        max_color_temp_kelvin=6500,
+    )
+    _, attributes = comparator.compute_expected(
+        "light", "turn_on", {"color_temp_kelvin": "2000"}, ["color_temp_kelvin"], light
+    )
+    assert attributes == {"color_temp_kelvin": 2200}
+
+
+def test_fan_percentage_accepts_the_neighbouring_speeds_only():
+    def matches(requested, reported, step=100 / 3):
+        fan = State("fan.test", "on", {"percentage": reported, "percentage_step": step})
+        return comparator.compare(None, {"percentage": requested}, {"percentage": 5}, fan).ok
+
+    assert matches(50, 33)
+    assert matches(50, 66)
+    assert not matches(50, 100)
+    # 66 % is one of its speeds: no leeway.
+    assert matches(66, 66)
+    assert not matches(66, 33)
+    assert not matches(66, 100)
+    # A fan that stayed off did not obey.
+    assert not matches(10, 0)
+    assert not matches(0, 33)
