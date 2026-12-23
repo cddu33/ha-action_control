@@ -1,3 +1,6 @@
 # Tracks Home Assistant 2026.8.3, the version the suite is verified against.
 pytest-homeassistant-custom-component==0.13.357
+# Not pinned by the package above, whose fixtures break on newer releases.
+# Take it from Home Assistant's package_constraints.txt when bumping.
+habluetooth==6.26.5
 ruff==0.16.4
