@@ -11,13 +11,9 @@ from homeassistant.components.vacuum import (
     VacuumActivity,
     VacuumEntityFeature,
 )
-from homeassistant.core import HomeAssistant
-from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import setup_test_component_platform
 
-from custom_components.action_control.const import DATA_ENGINE, DOMAIN
 from custom_components.action_control.models import Rule, RuleStatus
-from tests.conftest import make_entry
+from tests.conftest import command, make_bench_rule, setup_bench
 
 
 class SimVacuum(StateVacuumEntity):
@@ -62,50 +58,20 @@ class SimVacuum(StateVacuumEntity):
             self.async_write_ha_state()
 
 
-def _vacuum_rule(**overrides: Any) -> Rule:
-    fields: dict[str, Any] = dict(
-        name="Vacuum watchdog",
-        domains=["vacuum"],
-        services=["start", "pause", "stop", "return_to_base", "clean_spot"],
-        attributes_to_check=[],
-        tolerances={},
-        retries=1,
-        retry_delay=0.02,
-        check_delay=0.02,
+def _vacuum_rule() -> Rule:
+    return make_bench_rule(
+        "vacuum", ["start", "pause", "stop", "return_to_base", "clean_spot"]
     )
-    fields.update(overrides)
-    return Rule(**fields)
-
-
-async def _setup(hass: HomeAssistant, vacuum: SimVacuum, rule: Rule):
-    setup_test_component_platform(hass, "vacuum", [vacuum])
-    assert await async_setup_component(hass, "vacuum", {"vacuum": {"platform": "test"}})
-    entry = make_entry(rule)
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    notifications: list[str] = []
-    hass.services.async_register(
-        "persistent_notification",
-        "create",
-        lambda call: notifications.append(call.data["message"]),
-    )
-    return hass.data[DOMAIN][entry.entry_id][DATA_ENGINE], notifications
-
-
-async def _command(hass: HomeAssistant, entity_id: str, service: str) -> None:
-    await hass.services.async_call("vacuum", service, {"entity_id": entity_id})
-    await hass.async_block_till_done()
 
 
 async def test_an_obedient_vacuum_is_never_falsely_reported(hass):
     vacuum = SimVacuum("roomba")
     rule = _vacuum_rule()
-    engine, notifications = await _setup(hass, vacuum, rule)
+    engine, notifications = await setup_bench(hass, [vacuum], rule)
 
     for service in ("start", "pause", "stop", "return_to_base", "clean_spot"):
         engine.rule_status.clear()
-        await _command(hass, vacuum.entity_id, service)
+        await command(hass, vacuum.entity_id, service)
         assert engine.rule_status[rule.rule_id].status is RuleStatus.OK, service
 
     assert notifications == []
@@ -114,9 +80,9 @@ async def test_an_obedient_vacuum_is_never_falsely_reported(hass):
 async def test_a_vacuum_that_ignores_start_is_reported(hass):
     vacuum = SimVacuum("stuck", obeys=False)
     rule = _vacuum_rule()
-    engine, notifications = await _setup(hass, vacuum, rule)
+    engine, notifications = await setup_bench(hass, [vacuum], rule)
 
-    await _command(hass, vacuum.entity_id, "start")
+    await command(hass, vacuum.entity_id, "start")
 
     assert engine.rule_status[rule.rule_id].status is RuleStatus.FAILED
     assert len(notifications) == 1

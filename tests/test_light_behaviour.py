@@ -14,15 +14,11 @@ from typing import Any
 
 import pytest
 from homeassistant.components.light import ColorMode, LightEntity, LightEntityFeature
-from homeassistant.core import HomeAssistant
-from homeassistant.setup import async_setup_component
 from homeassistant.util import color as color_util
-from pytest_homeassistant_custom_component.common import setup_test_component_platform
 
-from custom_components.action_control.const import DATA_ENGINE, DOMAIN
 from custom_components.action_control.domain_defaults import DOMAIN_PRESETS
 from custom_components.action_control.models import Rule, RuleStatus
-from tests.conftest import make_entry
+from tests.conftest import command, make_bench_rule, send, setup_bench
 
 # The gamut of most Zigbee and recent Hue color bulbs.
 GAMUT_C = color_util.GamutType(
@@ -195,62 +191,30 @@ COMMANDS: list[tuple[str, dict[str, Any]]] = [
 
 def _light_rule(**overrides: Any) -> Rule:
     preset = DOMAIN_PRESETS["light"]
-    fields: dict[str, Any] = dict(
-        name="Lights",
-        domains=["light"],
-        services=["turn_on", "turn_off", "toggle"],
-        attributes_to_check=list(preset["attributes_to_check"]),
-        tolerances=dict(preset["tolerances"]),
-        retries=0,
-        # Not 0: the check must not depend on the bulb answering within the
-        # same loop iteration as the call.
-        check_delay=0.005,
+    return make_bench_rule(
+        "light",
+        **{
+            "services": ["turn_on", "turn_off", "toggle"],
+            "attributes_to_check": preset["attributes_to_check"],
+            "tolerances": preset["tolerances"],
+            "retries": 0,
+            "check_delay": 0.005,
+            **overrides,
+        },
     )
-    fields.update(overrides)
-    return Rule(**fields)
-
-
-async def _setup(
-    hass: HomeAssistant,
-    bulbs: list[SimLight],
-    rule: Rule,
-    *,
-    extra_light_platforms: list[dict[str, Any]] | None = None,
-):
-    setup_test_component_platform(hass, "light", bulbs)
-    platforms: list[dict[str, Any]] = [{"platform": "test"}]
-    if extra_light_platforms:
-        platforms.extend(extra_light_platforms)
-    assert await async_setup_component(hass, "light", {"light": platforms})
-    entry = make_entry(rule)
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    notifications: list[str] = []
-    hass.services.async_register(
-        "persistent_notification",
-        "create",
-        lambda call: notifications.append(call.data["message"]),
-    )
-    return hass.data[DOMAIN][entry.entry_id][DATA_ENGINE], notifications
-
-
-async def _command(hass: HomeAssistant, entity_id: str, service: str, data: dict) -> None:
-    await hass.services.async_call("light", service, {"entity_id": entity_id, **data})
-    await hass.async_block_till_done()
 
 
 async def test_a_bulb_that_obeys_is_never_reported(hass):
     """Every bulb type, every kind of request, from off and from on."""
     bulbs = _bulbs()
     rule = _light_rule()
-    engine, _ = await _setup(hass, bulbs, rule)
+    engine, _ = await setup_bench(hass, bulbs, rule)
 
     false_failures = []
     for bulb, start, (service, data) in itertools.product(bulbs, ("off", "on"), COMMANDS):
-        await _command(hass, bulb.entity_id, f"turn_{start}", {})
+        await command(hass, bulb.entity_id, f"turn_{start}")
         engine.rule_status.clear()
-        await _command(hass, bulb.entity_id, service, data)
+        await command(hass, bulb.entity_id, service, **data)
         status = engine.rule_status.get(rule.rule_id)
         if status is not None and status.status is not RuleStatus.OK:
             false_failures.append((bulb.entity_id, start, service, data, status.mismatches))
@@ -274,24 +238,22 @@ async def test_a_mixed_light_group_is_never_falsely_reported(hass):
     does not always land where a single bulb's math would predict."""
     bulbs = _bulbs()
     rule = _light_rule(entity_id_pattern="light.mixed_group")
-    engine, _ = await _setup(
+    engine, _ = await setup_bench(
         hass,
         bulbs,
         rule,
-        extra_light_platforms=[
-            {
-                "platform": "group",
-                "name": "Mixed Group",
-                "entities": ["light.rgb_raw", "light.ct_only", "light.onoff"],
-            }
-        ],
+        {
+            "platform": "group",
+            "name": "Mixed Group",
+            "entities": ["light.rgb_raw", "light.ct_only", "light.onoff"],
+        },
     )
 
     false_failures = []
     for start, (service, data) in itertools.product(("off", "on"), _GROUP_COMMANDS):
-        await _command(hass, "light.mixed_group", f"turn_{start}", {})
+        await command(hass, "light.mixed_group", f"turn_{start}")
         engine.rule_status.clear()
-        await _command(hass, "light.mixed_group", service, data)
+        await command(hass, "light.mixed_group", service, **data)
         status = engine.rule_status.get(rule.rule_id)
         if status is not None and status.status is not RuleStatus.OK:
             false_failures.append((start, service, data, status.mismatches))
@@ -317,12 +279,12 @@ async def test_a_mixed_light_group_is_never_falsely_reported(hass):
 async def test_a_bulb_that_ignores_the_request_is_reported(hass, bulb_index, data):
     bulbs = _bulbs()
     rule = _light_rule()
-    engine, notifications = await _setup(hass, bulbs, rule)
+    engine, notifications = await setup_bench(hass, bulbs, rule)
     bulb = bulbs[bulb_index]
-    await _command(hass, bulb.entity_id, "turn_on", {})
+    await command(hass, bulb.entity_id, "turn_on")
     bulb.deaf = True
 
-    await _command(hass, bulb.entity_id, "turn_on", data)
+    await command(hass, bulb.entity_id, "turn_on", **data)
 
     assert engine.rule_status[rule.rule_id].status is RuleStatus.FAILED
     assert len(notifications) == 1
@@ -333,9 +295,9 @@ async def test_a_toggle_is_not_replayed_as_a_toggle(hass):
     would turn it off again."""
     bulb = SimLight("slow", {ColorMode.BRIGHTNESS}, attribute_delay=0.2)
     rule = _light_rule(retries=1, check_delay=0.05, retry_delay=0.3)
-    await _setup(hass, [bulb], rule)
+    await setup_bench(hass, [bulb], rule)
 
-    await _command(hass, bulb.entity_id, "toggle", {"brightness": 200})
+    await command(hass, bulb.entity_id, "toggle", brightness=200)
     await asyncio.sleep(0.5)
     await hass.async_block_till_done()
 
@@ -349,9 +311,9 @@ async def test_dimming_down_an_off_light_is_not_a_failure(hass):
     from zero and leaves it off, which is all the press could do."""
     bulb = SimLight("dimmed", {ColorMode.BRIGHTNESS})
     rule = _light_rule(retries=2, check_delay=0.05, retry_delay=0.05)
-    _, notifications = await _setup(hass, [bulb], rule)
+    _, notifications = await setup_bench(hass, [bulb], rule)
 
-    await _command(hass, bulb.entity_id, "turn_on", {"brightness_step_pct": -10})
+    await command(hass, bulb.entity_id, "turn_on", brightness_step_pct=-10)
     await asyncio.sleep(0.3)
     await hass.async_block_till_done()
 
@@ -363,9 +325,9 @@ async def test_dimming_down_an_off_light_is_not_a_failure(hass):
 async def test_a_flash_is_neither_reported_nor_repeated(hass):
     bulb = SimLight("flashing", {ColorMode.BRIGHTNESS})
     rule = _light_rule(retries=2, check_delay=0.05, retry_delay=0.05)
-    _, notifications = await _setup(hass, [bulb], rule)
+    _, notifications = await setup_bench(hass, [bulb], rule)
 
-    await _command(hass, bulb.entity_id, "turn_on", {"flash": "short"})
+    await command(hass, bulb.entity_id, "turn_on", flash="short")
     await asyncio.sleep(0.3)
     await hass.async_block_till_done()
 
@@ -378,13 +340,13 @@ async def test_a_check_cancelled_by_an_unwatched_service_leaves_no_retrying(hass
     the check is one the rule doesn't watch."""
     bulb = SimLight("slow", {ColorMode.BRIGHTNESS}, delay=0.15)
     rule = _light_rule(services=["turn_on"], retries=2, check_delay=0.05, retry_delay=1)
-    engine, _ = await _setup(hass, [bulb], rule)
+    engine, _ = await setup_bench(hass, [bulb], rule)
 
-    await hass.services.async_call("light", "turn_on", {"entity_id": bulb.entity_id})
+    await send(hass, bulb.entity_id, "turn_on")
     await asyncio.sleep(0.1)
     assert engine.rule_status[rule.rule_id].status is RuleStatus.RETRYING
 
-    await _command(hass, bulb.entity_id, "turn_off", {})
+    await command(hass, bulb.entity_id, "turn_off")
 
     assert engine.rule_status[rule.rule_id].status is RuleStatus.IDLE
     # Let the slow bulb report: a timer left pending fails the test teardown.

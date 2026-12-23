@@ -10,14 +10,10 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
-from homeassistant.core import HomeAssistant
-from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import setup_test_component_platform
 
-from custom_components.action_control.const import DATA_ENGINE, DOMAIN
 from custom_components.action_control.domain_defaults import DOMAIN_PRESETS
 from custom_components.action_control.models import Rule, RuleStatus
-from tests.conftest import make_entry
+from tests.conftest import command, make_bench_rule, setup_bench
 
 
 class SimFan(FanEntity):
@@ -68,56 +64,33 @@ class SimFan(FanEntity):
 
 
 def _fan_rule(**overrides: Any) -> Rule:
+    services = [
+        "turn_on",
+        "turn_off",
+        "set_percentage",
+        "oscillate",
+        "set_preset_mode",
+        "increase_speed",
+        "decrease_speed",
+    ]
     preset = DOMAIN_PRESETS["fan"]
-    fields: dict[str, Any] = dict(
-        name="Fan watchdog",
-        domains=["fan"],
-        services=[
-            "turn_on",
-            "turn_off",
-            "set_percentage",
-            "oscillate",
-            "set_preset_mode",
-            "increase_speed",
-            "decrease_speed",
-        ],
-        attributes_to_check=list(preset["attributes_to_check"]),
-        tolerances=dict(preset["tolerances"]),
-        retries=1,
-        retry_delay=0.02,
-        check_delay=0.02,
+    return make_bench_rule(
+        "fan",
+        services,
+        **{
+            "attributes_to_check": preset["attributes_to_check"],
+            "tolerances": preset["tolerances"],
+            **overrides,
+        },
     )
-    fields.update(overrides)
-    return Rule(**fields)
-
-
-async def _setup(hass: HomeAssistant, fan: SimFan, rule: Rule):
-    setup_test_component_platform(hass, "fan", [fan])
-    assert await async_setup_component(hass, "fan", {"fan": {"platform": "test"}})
-    entry = make_entry(rule)
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    notifications: list[str] = []
-    hass.services.async_register(
-        "persistent_notification",
-        "create",
-        lambda call: notifications.append(call.data["message"]),
-    )
-    return hass.data[DOMAIN][entry.entry_id][DATA_ENGINE], notifications
-
-
-async def _command(hass: HomeAssistant, entity_id: str, service: str, data: dict) -> None:
-    await hass.services.async_call("fan", service, {"entity_id": entity_id, **data})
-    await hass.async_block_till_done()
 
 
 async def test_set_percentage_verifies_against_the_percentage_attribute(hass):
     fan = SimFan("ceiling")
     rule = _fan_rule()
-    engine, notifications = await _setup(hass, fan, rule)
+    engine, notifications = await setup_bench(hass, [fan], rule)
 
-    await _command(hass, fan.entity_id, "set_percentage", {"percentage": 60})
+    await command(hass, fan.entity_id, "set_percentage", percentage=60)
 
     assert engine.rule_status[rule.rule_id].status is RuleStatus.OK
     assert notifications == []
@@ -126,9 +99,9 @@ async def test_set_percentage_verifies_against_the_percentage_attribute(hass):
 async def test_a_fan_that_ignores_set_percentage_is_reported(hass):
     fan = SimFan("stuck", obeys=False)
     rule = _fan_rule()
-    engine, notifications = await _setup(hass, fan, rule)
+    engine, notifications = await setup_bench(hass, [fan], rule)
 
-    await _command(hass, fan.entity_id, "set_percentage", {"percentage": 60})
+    await command(hass, fan.entity_id, "set_percentage", percentage=60)
 
     assert engine.rule_status[rule.rule_id].status is RuleStatus.FAILED
     assert len(notifications) == 1
@@ -137,13 +110,13 @@ async def test_a_fan_that_ignores_set_percentage_is_reported(hass):
 async def test_oscillate_and_set_preset_mode_are_never_falsely_reported(hass):
     fan = SimFan("ceiling")
     rule = _fan_rule(attributes_to_check=["oscillating", "preset_mode"], tolerances={})
-    engine, notifications = await _setup(hass, fan, rule)
+    engine, notifications = await setup_bench(hass, [fan], rule)
 
-    await _command(hass, fan.entity_id, "oscillate", {"oscillating": True})
+    await command(hass, fan.entity_id, "oscillate", oscillating=True)
     assert engine.rule_status[rule.rule_id].status is RuleStatus.OK
 
     engine.rule_status.clear()
-    await _command(hass, fan.entity_id, "set_preset_mode", {"preset_mode": "eco"})
+    await command(hass, fan.entity_id, "set_preset_mode", preset_mode="eco")
     assert engine.rule_status[rule.rule_id].status is RuleStatus.OK
     assert notifications == []
 
@@ -153,10 +126,10 @@ async def test_increase_and_decrease_speed_are_never_falsely_reported(hass):
     verify, and nothing the entity could ever be "wrong" about."""
     fan = SimFan("ceiling")
     rule = _fan_rule()
-    engine, notifications = await _setup(hass, fan, rule)
+    engine, notifications = await setup_bench(hass, [fan], rule)
 
-    await _command(hass, fan.entity_id, "increase_speed", {"percentage_step": 10})
-    await _command(hass, fan.entity_id, "decrease_speed", {"percentage_step": 10})
+    await command(hass, fan.entity_id, "increase_speed", percentage_step=10)
+    await command(hass, fan.entity_id, "decrease_speed", percentage_step=10)
 
     assert notifications == []
     if rule.rule_id in engine.rule_status:

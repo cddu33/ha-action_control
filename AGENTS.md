@@ -71,8 +71,29 @@ and notifying when it doesn't.
   menu for every rule that already uses it.
 - The anti-loop context registry is **deliberately not** persisted across
   restarts: a restart already kills every in-flight run.
+- `matching.resolve_target_entities` must reach exactly what Home Assistant
+  would (it skips hidden, config and moved entities): a retry
+  names each entity explicitly, so one entity too many gets commanded.
+- A recovery is shared by the entities of a rule that fail together
+  (`Recovery` in `watchdog.py`): it is cancelled only when the last one
+  waiting for it goes away, and the action itself never is.
 - Escalation cooldowns *are* persisted (`Store`), and are armed **before** the
   recovery action runs, so entities failing together can't fire it repeatedly.
+
+## Tests
+
+- Shared helpers live in `tests/conftest.py`: `setup_rule` (one rule),
+  `setup_bench` (simulated devices behind the real Home Assistant
+  component), `record` / `record_notifications` (fake services), `send`
+  (issue a command) and `command` (issue it and wait for its check). Use
+  them rather than registering services and calling `async_call` by hand.
+- One file per subject: `test_watchdog.py` (a run and its outcome),
+  `test_superseding.py` (newer commands), `test_escalation.py`,
+  `test_<domain>_behaviour.py` (end to end, per domain),
+  `test_comparator.py` / `test_matching.py` (tables: add a row before
+  adding a test).
+- `habluetooth` is pinned in `requirements_test.txt` to the version in Home
+  Assistant's `package_constraints.txt`. Bump both together.
 
 ## Before pushing
 

@@ -1,101 +1,85 @@
 """Covers end to end: movement mode, and commands that overrule a check."""
 from __future__ import annotations
 
-import pytest
-from homeassistant.core import HomeAssistant, ServiceCall, callback
+import asyncio
+from collections.abc import Callable
+from typing import Any
 
-from custom_components.action_control.const import DATA_ENGINE, DOMAIN
-from custom_components.action_control.models import Rule, RuleStatus
-from tests.conftest import make_cover_rule, make_entry
+import pytest
+from homeassistant.core import HomeAssistant, ServiceCall
+
+from custom_components.action_control.models import RuleRunStatus, RuleStatus
+from tests.conftest import command, make_cover_rule, record, send, setup_rule
 
 COVER = "cover.volet_salon"
 
 
-async def _setup(hass: HomeAssistant, **overrides):
-    rule: Rule = make_cover_rule(
+async def _setup(hass: HomeAssistant, **overrides: Any) -> Callable[[], RuleRunStatus]:
+    """Returns a getter for the rule's status."""
+    rule = make_cover_rule(
         **{"escalation_enabled": False, "notify_persistent": False, **overrides}
     )
-    entry = make_entry(rule)
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    engine = hass.data[DOMAIN][entry.entry_id][DATA_ENGINE]
+    engine = await setup_rule(hass, rule)
     return lambda: engine.rule_status[rule.rule_id]
 
 
-def _register(hass: HomeAssistant, service: str, *outcomes) -> list[ServiceCall]:
-    """Register a cover service; the nth call applies the nth (state, position)."""
-    calls: list[ServiceCall] = []
+def _register(
+    hass: HomeAssistant, service: str, *outcomes: tuple[str, int | None] | None
+) -> list[ServiceCall]:
+    """A cover service whose nth call leads to the nth (state, position)."""
 
-    @callback
-    def _handle(call: ServiceCall) -> None:
-        calls.append(call)
-        outcome = outcomes[min(len(calls), len(outcomes)) - 1] if outcomes else None
-        if outcome is not None:
-            state, position = outcome
-            attributes = {} if position is None else {"current_position": position}
-            hass.states.async_set(COVER, state, attributes)
+    def _apply(call: ServiceCall) -> None:
+        if len(calls) <= len(outcomes) and (outcome := outcomes[len(calls) - 1]):
+            _set_cover(hass, *outcome)
 
-    hass.services.async_register("cover", service, _handle)
+    calls = record(hass, "cover", service, _apply)
     return calls
 
 
-async def _call(hass: HomeAssistant, service: str, **data) -> None:
-    await hass.services.async_call("cover", service, {"entity_id": COVER, **data}, blocking=True)
+def _set_cover(hass: HomeAssistant, state: str, position: int | None = None) -> None:
+    attributes = {} if position is None else {"current_position": position}
+    hass.states.async_set(COVER, state, attributes)
 
 
-async def test_a_cover_that_starts_moving_is_ok(hass):
-    status = await _setup(hass)
-    hass.states.async_set(COVER, "closed", {"current_position": 0})
-    calls = _register(hass, "open_cover", ("opening", 5))
-
-    await _call(hass, "open_cover")
-    await hass.async_block_till_done()
-
-    assert status().status is RuleStatus.OK
-    assert len(calls) == 1
-
-
-async def test_a_cover_turning_unavailable_is_not_moving(hass):
-    status = await _setup(hass)
-    hass.states.async_set(COVER, "closed", {"current_position": 0})
-    calls = _register(hass, "open_cover", ("unavailable", None))
-
-    await _call(hass, "open_cover")
-    await hass.async_block_till_done()
-
-    assert status().status is RuleStatus.FAILED
-    assert len(calls) == 2
-
-
-async def test_a_cover_moving_at_once_on_the_retry_is_seen(hass):
-    status = await _setup(hass)
-    hass.states.async_set(COVER, "closed", {"current_position": 0})
-    calls = _register(hass, "open_cover", None, ("open", 100))
-
-    await _call(hass, "open_cover")
-    await hass.async_block_till_done()
-
-    assert status().status is RuleStatus.OK
-    assert status().attempt == 1
-    assert len(calls) == 2
+# ---- movement mode ----
 
 
 @pytest.mark.parametrize(
-    ("service", "data"), [("stop_cover", {}), ("set_cover_position", {"position": 80})]
+    ("outcomes", "expected", "calls"),
+    [
+        ([("opening", 5)], RuleStatus.OK, 1),
+        ([None, ("open", 100)], RuleStatus.OK, 2),  # moves at once, on the retry
+        # Losing the attribute is not a movement.
+        ([("unavailable", None)], RuleStatus.FAILED, 2),
+        # Says "open" but never moves: the state alone does not count.
+        ([("open", 0)], RuleStatus.FAILED, 2),
+    ],
 )
-async def test_a_cover_stopped_or_repositioned_is_not_closed_again(hass, service, data):
-    await _setup(
-        hass, services=["close_cover"], wait_for_change=False, check_delay=0.05, retry_delay=0
-    )
-    hass.states.async_set(COVER, "open", {"current_position": 100})
-    closes = _register(hass, "close_cover", None)
-    _register(hass, service, ("open", 80))
+async def test_open_cover_in_movement_mode(hass, outcomes, expected, calls):
+    status = await _setup(hass)
+    _set_cover(hass, "closed", 0)
+    made = _register(hass, "open_cover", *outcomes)
 
-    await _call(hass, "close_cover")
-    await _call(hass, service, **data)
-    await hass.async_block_till_done()
+    await command(hass, COVER, "open_cover")
 
-    assert len(closes) == 1
+    assert status().status is expected
+    assert len(made) == calls
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"), [(("open", None), RuleStatus.OK), (None, RuleStatus.FAILED)]
+)
+async def test_a_cover_without_position_feedback_is_checked_on_its_state(
+    hass, outcome, expected
+):
+    """It must not time out waiting for an attribute that never changes."""
+    status = await _setup(hass, retries=0, check_delay=0.01, change_timeout=30)
+    _set_cover(hass, "closed")
+    _register(hass, "open_cover", outcome)
+
+    await asyncio.wait_for(command(hass, COVER, "open_cover"), 1)
+
+    assert status().status is expected
 
 
 @pytest.mark.parametrize(
@@ -108,11 +92,10 @@ async def test_a_cover_stopped_or_repositioned_is_not_closed_again(hass, service
 )
 async def test_set_position_is_verified_in_movement_mode(hass, position, outcome, expected, calls):
     status = await _setup(hass)
-    hass.states.async_set(COVER, "open", {"current_position": 100})
+    _set_cover(hass, "open", 100)
     made = _register(hass, "set_cover_position", outcome)
 
-    await _call(hass, "set_cover_position", position=position)
-    await hass.async_block_till_done()
+    await command(hass, COVER, "set_cover_position", position=position)
 
     assert status().status is expected
     assert len(made) == calls
@@ -120,10 +103,29 @@ async def test_set_position_is_verified_in_movement_mode(hass, position, outcome
 
 async def test_set_position_without_position_feedback_is_not_a_failure(hass):
     status = await _setup(hass, check_delay=0, retry_delay=0)
-    hass.states.async_set(COVER, "open")
+    _set_cover(hass, "open")
     _register(hass, "set_cover_position")
 
-    await _call(hass, "set_cover_position", position=20)
-    await hass.async_block_till_done()
+    await command(hass, COVER, "set_cover_position", position=20)
 
     assert status().status is RuleStatus.OK
+
+
+# ---- overruled by hand ----
+
+
+@pytest.mark.parametrize(
+    ("service", "data"), [("stop_cover", {}), ("set_cover_position", {"position": 80})]
+)
+async def test_a_cover_stopped_or_repositioned_is_not_closed_again(hass, service, data):
+    await _setup(
+        hass, services=["close_cover"], wait_for_change=False, check_delay=0.05, retry_delay=0
+    )
+    _set_cover(hass, "open", 100)
+    closes = _register(hass, "close_cover", None)
+    _register(hass, service, ("open", 80))
+
+    await send(hass, COVER, "close_cover")
+    await command(hass, COVER, service, **data)
+
+    assert len(closes) == 1

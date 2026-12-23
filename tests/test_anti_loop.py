@@ -8,14 +8,11 @@ fragile external guard-switch pattern from the original automations.
 """
 from __future__ import annotations
 
-from homeassistant.const import EVENT_CALL_SERVICE
-from homeassistant.core import Context, Event
-from pytest_homeassistant_custom_component.common import async_mock_service
+import pytest
+from homeassistant.core import Context
 
-from custom_components.action_control.const import DATA_ENGINE, DOMAIN
 from custom_components.action_control.context_registry import SelfIssuedContexts
-from custom_components.action_control.coordinator import ActionControlEngine
-from tests.conftest import make_entry, make_light_rule
+from tests.conftest import command, make_light_rule, record, setup_rule
 
 
 def test_self_issued_context_is_recognized():
@@ -43,68 +40,20 @@ def test_context_expires_after_ttl(monkeypatch):
     assert not registry.is_self_issued(ctx.id)
 
 
-class _FakeEntry:
-    def __init__(self, options):
-        self.options = options
-        self.entry_id = "test_entry"
-
-
-async def test_self_issued_event_does_not_spawn_a_task(hass):
+@pytest.mark.parametrize("self_issued", [True, False])
+async def test_only_calls_that_are_not_ours_start_a_run(hass, self_issued):
     rule = make_light_rule()
-    entry = _FakeEntry(
-        {"rules": {rule.rule_id: rule.to_dict()}, "global": {"enabled": True}}
-    )
-    engine = ActionControlEngine(hass, entry)
+    engine = await setup_rule(hass, rule)
+    hass.states.async_set("light.kitchen", "off")
+    record(hass, "light", "turn_on")
+    context = engine.contexts.new_context() if self_issued else Context()
 
-    ctx = engine.contexts.new_context()
-    event = Event(
-        EVENT_CALL_SERVICE,
-        {
-            "domain": "light",
-            "service": "turn_on",
-            "service_data": {"entity_id": "light.kitchen", "brightness": 200},
-        },
-        context=ctx,
+    await hass.services.async_call(
+        "light", "turn_on", {"entity_id": "light.kitchen"}, context=context
     )
-
-    engine._handle_call_service(event)  # noqa: SLF001 - testing the listener directly
     await hass.async_block_till_done()
 
-    assert len(engine._tasks) == 0  # noqa: SLF001
-
-
-async def test_user_issued_event_does_spawn_a_task(hass, monkeypatch):
-    rule = make_light_rule()
-    entry = _FakeEntry(
-        {"rules": {rule.rule_id: rule.to_dict()}, "global": {"enabled": True}}
-    )
-    engine = ActionControlEngine(hass, entry)
-    hass.states.async_set("light.kitchen", "on", {"brightness": 200, "rgb_color": [1, 1, 1]})
-
-    dispatched = []
-
-    async def _fake_watchdog(*args, **kwargs):
-        dispatched.append(args)
-
-    monkeypatch.setattr(
-        "custom_components.action_control.coordinator.watchdog.async_run_watchdog",
-        _fake_watchdog,
-    )
-
-    event = Event(
-        EVENT_CALL_SERVICE,
-        {
-            "domain": "light",
-            "service": "turn_on",
-            "service_data": {"entity_id": "light.kitchen", "brightness": 200},
-        },
-        context=Context(),
-    )
-
-    engine._handle_call_service(event)  # noqa: SLF001
-    await hass.async_block_till_done()
-
-    assert dispatched, "a non-self-issued event should trigger rule dispatch"
+    assert bool(engine.rule_status) is not self_issued
 
 
 def test_held_context_outlives_the_ttl_until_released():
@@ -132,18 +81,14 @@ async def test_recovery_action_longer_than_the_ttl_is_not_watched(hass):
             {"action": "switch.turn_on", "target": {"entity_id": "switch.gateway"}},
         ],
     )
-    entry = make_entry(rule)
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    engine = hass.data[DOMAIN][entry.entry_id][DATA_ENGINE]
+    engine = await setup_rule(hass, rule)
     engine.contexts._ttl = 0.02
     hass.states.async_set("light.a", "off")
     hass.states.async_set("switch.gateway", "off")
-    gateway_calls = async_mock_service(hass, "switch", "turn_on")
-    async_mock_service(hass, "light", "turn_on")
+    gateway_calls = record(hass, "switch", "turn_on")
+    record(hass, "light", "turn_on")
 
-    await hass.services.async_call("light", "turn_on", {"entity_id": "light.a"}, blocking=True)
-    await hass.async_block_till_done()
+    await command(hass, "light.a", "turn_on")
 
     assert len(gateway_calls) == 1
     assert engine.rule_status[rule.rule_id].entity_id == "light.a"

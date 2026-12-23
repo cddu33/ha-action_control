@@ -1,8 +1,11 @@
 """Tests for target resolution and rule-matching filters."""
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -15,318 +18,199 @@ from custom_components.action_control.models import Rule
 from tests.conftest import make_light_rule
 
 
-def _make_device(hass) -> dr.DeviceEntry:
-    entry = MockConfigEntry(domain="test")
-    entry.add_to_hass(hass)
-    return dr.async_get(hass).async_get_or_create(
-        config_entry_id=entry.entry_id, identifiers={("test", entry.entry_id)}
-    )
+class Home:
+    """A living room on the ground floor, holding one device with a switch.
 
+    Area, device and entity each carry a label of their own.
+    """
 
-async def test_resolve_entities_from_area(hass):
-    area = ar.async_get(hass).async_get_or_create("Kitchen")
-    ent_reg = er.async_get(hass)
-    entry = ent_reg.async_get_or_create(
-        "light", "test", "kitchen_light", suggested_object_id="kitchen"
-    )
-    ent_reg.async_update_entity(entry.entity_id, area_id=area.id)
-    hass.states.async_set(entry.entity_id, "off")
+    def __init__(self, hass: HomeAssistant, **switch: Any) -> None:
+        self.hass = hass
+        labels = lr.async_get(hass)
+        self.labels = {
+            on: labels.async_create(on).label_id for on in ("area", "device", "entity")
+        }
+        self.floor_id = fr.async_get(hass).async_create("Ground").floor_id
+        areas = ar.async_get(hass)
+        self.area_id = areas.async_create(
+            "Living room", floor_id=self.floor_id, labels={self.labels["area"]}
+        ).id
+        self.other_area_id = areas.async_create("Kitchen").id
 
-    resolved = matching.resolve_target_entities(hass, {"area_id": [area.id]})
-    assert entry.entity_id in resolved
-
-
-async def test_resolve_entities_from_floor(hass):
-    floor = fr.async_get(hass).async_create("Upstairs")
-    area_reg = ar.async_get(hass)
-    area = area_reg.async_get_or_create("Bedroom")
-    area_reg.async_update(area.id, floor_id=floor.floor_id)
-    ent_reg = er.async_get(hass)
-    entry = ent_reg.async_get_or_create(
-        "light", "test", "bedroom_light", suggested_object_id="bedroom"
-    )
-    ent_reg.async_update_entity(entry.entity_id, area_id=area.id)
-    hass.states.async_set(entry.entity_id, "off")
-
-    resolved = matching.resolve_target_entities(hass, {"floor_id": [floor.floor_id]})
-    assert entry.entity_id in resolved
-
-
-async def test_resolve_entities_from_device(hass):
-    device = _make_device(hass)
-    ent_reg = er.async_get(hass)
-    entry = ent_reg.async_get_or_create(
-        "light", "test", "device_light", suggested_object_id="device_light"
-    )
-    ent_reg.async_update_entity(entry.entity_id, device_id=device.id)
-    hass.states.async_set(entry.entity_id, "off")
-
-    resolved = matching.resolve_target_entities(hass, {"device_id": [device.id]})
-    assert entry.entity_id in resolved
-
-
-async def test_resolve_entities_from_label(hass):
-    label = lr.async_get(hass).async_create("watched")
-    ent_reg = er.async_get(hass)
-    entry = ent_reg.async_get_or_create(
-        "switch", "test", "labeled_switch", suggested_object_id="labeled"
-    )
-    ent_reg.async_update_entity(entry.entity_id, labels={label.label_id})
-    hass.states.async_set(entry.entity_id, "off")
-
-    resolved = matching.resolve_target_entities(hass, {"label_id": [label.label_id]})
-    assert entry.entity_id in resolved
-
-
-async def test_resolve_entities_from_label_on_device(hass):
-    """A label on the device expands to the device's entities too."""
-    label = lr.async_get(hass).async_create("watched-device")
-    device = _make_device(hass)
-    dr.async_get(hass).async_update_device(device.id, labels={label.label_id})
-    ent_reg = er.async_get(hass)
-    entry = ent_reg.async_get_or_create(
-        "light", "test", "labeled_device_light", suggested_object_id="labeled_device"
-    )
-    ent_reg.async_update_entity(entry.entity_id, device_id=device.id)
-    hass.states.async_set(entry.entity_id, "off")
-
-    resolved = matching.resolve_target_entities(hass, {"label_id": [label.label_id]})
-    assert entry.entity_id in resolved
-
-
-async def test_disabled_entities_are_never_resolved(hass):
-    """A disabled entity has no state, so watching it would fail forever."""
-    area = ar.async_get(hass).async_get_or_create("Office")
-    ent_reg = er.async_get(hass)
-    enabled = ent_reg.async_get_or_create(
-        "light", "test", "office_light", suggested_object_id="office"
-    )
-    disabled = ent_reg.async_get_or_create(
-        "light",
-        "test",
-        "spare_light",
-        suggested_object_id="spare",
-        disabled_by=er.RegistryEntryDisabler.USER,
-    )
-    for entry in (enabled, disabled):
-        ent_reg.async_update_entity(entry.entity_id, area_id=area.id)
-
-    resolved = matching.resolve_target_entities(hass, {"area_id": [area.id]})
-    assert enabled.entity_id in resolved
-    assert disabled.entity_id not in resolved
-
-
-async def test_rule_matches_service_domain_and_service():
-    rule = make_light_rule(services=["turn_on"])
-    assert matching.rule_matches_service(rule, "light", "turn_on")
-    assert not matching.rule_matches_service(rule, "light", "turn_off")
-    assert not matching.rule_matches_service(rule, "switch", "turn_on")
-
-
-async def test_rule_matches_service_empty_services_is_wildcard():
-    rule = make_light_rule(services=[])
-    assert matching.rule_matches_service(rule, "light", "anything")
-
-
-async def test_entity_matches_rule_entity_id_pattern(hass):
-    hass.states.async_set("cover.volet_salon", "closed", {"current_position": 0})
-    hass.states.async_set("cover.autre", "closed", {"current_position": 0})
-    rule = Rule(name="covers", domains=["cover"], entity_id_pattern="cover.volet_*")
-    assert matching.entity_matches_rule(hass, rule, "cover.volet_salon")
-    assert not matching.entity_matches_rule(hass, rule, "cover.autre")
-
-
-async def test_entity_matches_rule_exclude_patterns(hass):
-    """The case this exists for: a switch also exposed as a light would
-    otherwise be verified twice for a single command."""
-    hass.states.async_set("switch.lumiere_salon", "off")
-    hass.states.async_set("light.lumiere_salon", "off")
-    hass.states.async_set("light.couloir", "off")
-
-    rule = Rule(
-        name="r",
-        domains=["light", "switch"],
-        entity_id_exclude_patterns=["light.lumiere_*", "light.salon_multiprise_*"],
-    )
-    assert matching.entity_matches_rule(hass, rule, "switch.lumiere_salon")
-    assert not matching.entity_matches_rule(hass, rule, "light.lumiere_salon")
-    # Anything the patterns don't name stays watched.
-    assert matching.entity_matches_rule(hass, rule, "light.couloir")
-
-
-async def test_exclude_patterns_win_over_the_include_pattern(hass):
-    hass.states.async_set("cover.volet_salon", "closed")
-    rule = Rule(
-        name="r",
-        domains=["cover"],
-        entity_id_pattern="cover.volet_*",
-        entity_id_exclude_patterns=["cover.volet_salon"],
-    )
-    assert not matching.entity_matches_rule(hass, rule, "cover.volet_salon")
-
-
-async def test_entity_matches_rule_name_pattern(hass):
-    hass.states.async_set("light.x", "on", {"friendly_name": "Salon Lamp"})
-    rule = Rule(name="r", domains=["light"], name_pattern="salon*")
-    assert matching.entity_matches_rule(hass, rule, "light.x")
-
-
-async def test_entity_matches_rule_label_filter(hass):
-    label = lr.async_get(hass).async_create("watched")
-    ent_reg = er.async_get(hass)
-    entry = ent_reg.async_get_or_create(
-        "switch", "test", "labeled_switch", suggested_object_id="labeled"
-    )
-    ent_reg.async_update_entity(entry.entity_id, labels={label.label_id})
-    hass.states.async_set(entry.entity_id, "off")
-
-    rule = Rule(name="r", domains=["switch"], label_ids=[label.label_id])
-    assert matching.entity_matches_rule(hass, rule, entry.entity_id)
-
-    other_rule = Rule(name="r2", domains=["switch"], label_ids=["some-other-label"])
-    assert not matching.entity_matches_rule(hass, other_rule, entry.entity_id)
-
-
-async def test_entity_matches_rule_area_filter(hass):
-    area = ar.async_get(hass).async_get_or_create("Garage")
-    ent_reg = er.async_get(hass)
-    entry = ent_reg.async_get_or_create(
-        "switch", "test", "garage_switch", suggested_object_id="garage"
-    )
-    ent_reg.async_update_entity(entry.entity_id, area_id=area.id)
-    hass.states.async_set(entry.entity_id, "off")
-
-    rule = Rule(name="r", domains=["switch"], area_ids=[area.id])
-    assert matching.entity_matches_rule(hass, rule, entry.entity_id)
-
-    other_rule = Rule(name="r2", domains=["switch"], area_ids=["some-other-area"])
-    assert not matching.entity_matches_rule(hass, other_rule, entry.entity_id)
-
-
-async def test_entity_matches_rule_device_filter(hass):
-    device = _make_device(hass)
-    ent_reg = er.async_get(hass)
-    entry = ent_reg.async_get_or_create(
-        "switch", "test", "device_switch", suggested_object_id="device_switch"
-    )
-    ent_reg.async_update_entity(entry.entity_id, device_id=device.id)
-    hass.states.async_set(entry.entity_id, "off")
-
-    rule = Rule(name="r", domains=["switch"], device_ids=[device.id])
-    assert matching.entity_matches_rule(hass, rule, entry.entity_id)
-
-    other_rule = Rule(name="r2", domains=["switch"], device_ids=["some-other-device"])
-    assert not matching.entity_matches_rule(hass, other_rule, entry.entity_id)
-
-
-async def test_entity_matches_rule_wrong_domain_never_matches(hass):
-    hass.states.async_set("switch.x", "off")
-    rule = Rule(name="r", domains=["light"])
-    assert not matching.entity_matches_rule(hass, rule, "switch.x")
-
-
-async def test_entity_matches_rule_exclude_by_entity(hass):
-    """Picking the duplicate entity by hand, rather than writing a pattern."""
-    hass.states.async_set("switch.lumiere_salon", "off")
-    hass.states.async_set("light.lumiere_salon", "off")
-
-    rule = Rule(
-        name="r",
-        domains=["light", "switch"],
-        entity_id_exclude=["light.lumiere_salon"],
-    )
-    assert matching.entity_matches_rule(hass, rule, "switch.lumiere_salon")
-    assert not matching.entity_matches_rule(hass, rule, "light.lumiere_salon")
-
-
-async def test_entity_matches_rule_exclude_by_device(hass):
-    """A device exclusion drops every entity that device exposes."""
-    excluded = _make_device(hass)
-    kept = _make_device(hass)
-    ent_reg = er.async_get(hass)
-    entries = {}
-    for name, device in (("excluded", excluded), ("kept", kept)):
-        entry = ent_reg.async_get_or_create(
-            "switch", "test", f"{name}_switch", suggested_object_id=name
+        entry = MockConfigEntry(domain="test")
+        entry.add_to_hass(hass)
+        devices = dr.async_get(hass)
+        self.device_id = devices.async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={("test", "module")}
+        ).id
+        devices.async_update_device(
+            self.device_id, area_id=self.area_id, labels={self.labels["device"]}
         )
-        ent_reg.async_update_entity(entry.entity_id, device_id=device.id)
-        hass.states.async_set(entry.entity_id, "off")
-        entries[name] = entry
+        self.switch = er.async_get(hass).async_get_or_create(
+            "switch", "test", "relay", device_id=self.device_id, **switch
+        ).entity_id
+        self.update_switch(labels={self.labels["entity"]})
+        hass.states.async_set(self.switch, "off")
 
-    rule = Rule(name="r", domains=["switch"], device_id_exclude=[excluded.id])
-    assert not matching.entity_matches_rule(hass, rule, entries["excluded"].entity_id)
-    assert matching.entity_matches_rule(hass, rule, entries["kept"].entity_id)
+    def update_switch(self, **changes: Any) -> None:
+        er.async_get(self.hass).async_update_entity(self.switch, **changes)
+
+    def targets(self) -> dict[str, dict[str, Any]]:
+        """Every indirect way of targeting the switch."""
+        return {
+            "floor": {"floor_id": [self.floor_id]},
+            "area": {"area_id": self.area_id},
+            "device": {"device_id": [self.device_id]},
+            **{f"label on {on}": {"label_id": label} for on, label in self.labels.items()},
+        }
+
+    def reached_by(self) -> set[str]:
+        return {
+            name
+            for name, target in self.targets().items()
+            if matching.resolve_target_entities(self.hass, target) == {self.switch}
+        }
 
 
-def _registry_switch(hass, unique_id: str, **kwargs) -> tuple[str, ar.AreaEntry, dr.DeviceEntry]:
-    """A switch on a device that sits in the living room."""
-    area = ar.async_get(hass).async_get_or_create("Living room")
-    device = _make_device(hass)
-    dr.async_get(hass).async_update_device(device.id, area_id=area.id)
-    entry = er.async_get(hass).async_get_or_create(
-        "switch", "test", unique_id, device_id=device.id, **kwargs
-    )
-    return entry.entity_id, area, device
+# ---- which entities a call targets ----
 
 
 @pytest.mark.parametrize(
-    "kwargs",
+    ("switch", "out_of_reach"),
     [
-        {"entity_category": EntityCategory.CONFIG},
-        {"entity_category": EntityCategory.DIAGNOSTIC},
-        {"hidden_by": er.RegistryEntryHider.USER},
+        ({}, set()),
+        # Labelled directly, a config or diagnostic entity was meant.
+        (
+            {"entity_category": EntityCategory.CONFIG},
+            {"floor", "area", "device", "label on area", "label on device"},
+        ),
+        (
+            {"entity_category": EntityCategory.DIAGNOSTIC},
+            {"floor", "area", "device", "label on area", "label on device"},
+        ),
+        ({"hidden_by": er.RegistryEntryHider.USER}, None),
+        # No state at all: watching it would fail forever.
+        ({"disabled_by": er.RegistryEntryDisabler.USER}, None),
     ],
 )
-async def test_indirect_targets_leave_out_what_home_assistant_does(hass, kwargs):
-    entity_id, area, device = _registry_switch(hass, "lock", **kwargs)
+async def test_indirect_targets_reach_what_home_assistant_does(hass, switch, out_of_reach):
+    home = Home(hass, **switch)
+    everything = set(home.targets())
+    assert home.reached_by() == (set() if out_of_reach is None else everything - out_of_reach)
 
-    assert matching.resolve_target_entities(hass, {"area_id": area.id}) == set()
-    assert matching.resolve_target_entities(hass, {"device_id": device.id}) == set()
-    # Named explicitly, it is a target like any other.
-    assert matching.resolve_target_entities(hass, {"entity_id": entity_id}) == {entity_id}
+    # Named explicitly, any enabled entity is a target.
+    named = matching.resolve_target_entities(hass, {"entity_id": home.switch})
+    assert named == (set() if "disabled_by" in switch else {home.switch})
 
 
 async def test_entity_with_its_own_area_does_not_follow_its_device(hass):
-    entity_id, living, _ = _registry_switch(hass, "moved")
-    assert matching.resolve_target_entities(hass, {"area_id": living.id}) == {entity_id}
+    home = Home(hass)
+    home.update_switch(area_id=home.other_area_id)
 
-    kitchen = ar.async_get(hass).async_get_or_create("Kitchen")
-    er.async_get(hass).async_update_entity(entity_id, area_id=kitchen.id)
-    assert matching.resolve_target_entities(hass, {"area_id": living.id}) == set()
-    assert matching.resolve_target_entities(hass, {"area_id": kitchen.id}) == {entity_id}
-
-
-async def test_label_set_on_an_area_reaches_its_entities(hass):
-    entity_id, area, _ = _registry_switch(hass, "labelled")
-    label = lr.async_get(hass).async_create("Night")
-    ar.async_get(hass).async_update(area.id, labels={label.label_id})
-    assert matching.resolve_target_entities(hass, {"label_id": label.label_id}) == {entity_id}
+    assert home.reached_by() == {"device", "label on device", "label on entity"}
+    assert matching.resolve_target_entities(hass, {"area_id": home.other_area_id}) == {
+        home.switch
+    }
 
 
-async def test_name_pattern_matches_the_own_and_the_displayed_name(hass):
-    entity_id, _, _ = _registry_switch(
-        hass, "relay", original_name="Relay", has_entity_name=True
-    )
-    hass.states.async_set(entity_id, "on", {"friendly_name": "Garage module Relay"})
-
-    def matches(pattern):
-        return matching.entity_matches_rule(
-            hass, Rule(domains=["switch"], name_pattern=pattern), entity_id
-        )
-
-    assert matches("relay")
-    assert matches("garage*")
-    assert not matches("kitchen*")
-
-
-async def test_entity_ids_are_read_as_home_assistant_does(hass):
+@pytest.mark.parametrize(
+    ("entity_id", "expected"),
+    [
+        ("light.a", {"light.a"}),
+        (["light.a", "light.b"], {"light.a", "light.b"}),
+        ("light.a, Light.B", {"light.a", "light.b"}),
+        ("all", {"light.a"}),
+        (["all"], {"light.a"}),
+        ("none", set()),
+        (None, set()),
+    ],
+)
+async def test_entity_ids_are_read_as_home_assistant_does(hass, entity_id, expected):
     hass.states.async_set("light.a", "on")
     hass.states.async_set("switch.b", "on")
+    assert (
+        matching.resolve_target_entities(hass, {"entity_id": entity_id}, "light") == expected
+    )
 
-    def resolve(entity_id):
-        return matching.resolve_target_entities(hass, {"entity_id": entity_id}, "light")
 
-    assert resolve("light.a, Light.B") == {"light.a", "light.b"}
-    assert resolve("all") == {"light.a"}
-    assert resolve(["all"]) == {"light.a"}
-    assert resolve("none") == set()
+# ---- which rules apply ----
+
+
+@pytest.mark.parametrize(
+    ("services", "domain", "service", "matches"),
+    [
+        (["turn_on"], "light", "turn_on", True),
+        (["turn_on"], "light", "turn_off", False),
+        (["turn_on"], "switch", "turn_on", False),
+        ([], "light", "anything", True),
+    ],
+)
+def test_rule_matches_service(services, domain, service, matches):
+    rule = make_light_rule(services=services)
+    assert matching.rule_matches_service(rule, domain, service) is matches
+
+
+@pytest.mark.parametrize(
+    ("filters", "entity_id", "matches"),
+    [
+        ({"domains": ["light"]}, "switch.lumiere_salon", False),
+        ({"entity_id_pattern": "light.lum*"}, "light.lumiere_salon", True),
+        ({"entity_id_pattern": "light.lum*"}, "light.couloir", False),
+        ({"name_pattern": "SALON*"}, "light.lumiere_salon", True),
+        ({"name_pattern": "salon*"}, "light.couloir", False),
+        # What exclusions exist for: a switch also exposed as a light would
+        # otherwise be verified twice for a single command.
+        ({"entity_id_exclude": ["light.lumiere_salon"]}, "light.lumiere_salon", False),
+        ({"entity_id_exclude": ["light.lumiere_salon"]}, "switch.lumiere_salon", True),
+        ({"entity_id_exclude_patterns": ["x.*", "light.lum*"]}, "light.lumiere_salon", False),
+        ({"entity_id_exclude_patterns": ["x.*", "light.lum*"]}, "switch.lumiere_salon", True),
+        ({"entity_id_exclude_patterns": ["x.*", "light.lum*"]}, "light.couloir", True),
+        # Exclusion wins over inclusion.
+        (
+            {
+                "entity_id_pattern": "light.lum*",
+                "entity_id_exclude_patterns": ["light.lumiere_salon"],
+            },
+            "light.lumiere_salon",
+            False,
+        ),
+    ],
+)
+async def test_entity_matches_rule_by_id_and_name(hass, filters, entity_id, matches):
+    hass.states.async_set("switch.lumiere_salon", "off", {"friendly_name": "Salon"})
+    hass.states.async_set("light.lumiere_salon", "off", {"friendly_name": "Salon Lamp"})
+    hass.states.async_set("light.couloir", "off", {"friendly_name": "Couloir"})
+    rule = Rule(**{"domains": ["light", "switch"], **filters})
+    assert matching.entity_matches_rule(hass, rule, entity_id) is matches
+
+
+async def test_entity_matches_rule_by_area_label_and_device(hass):
+    home = Home(hass)
+
+    def matches(**filters: Any) -> bool:
+        rule = Rule(domains=["switch"], **filters)
+        return matching.entity_matches_rule(hass, rule, home.switch)
+
+    assert matches(area_ids=[home.area_id])  # through its device
+    assert not matches(area_ids=[home.other_area_id])
+    assert matches(label_ids=[home.labels["entity"]])
+    assert matches(label_ids=[home.labels["device"]])
+    assert not matches(label_ids=["other"])
+    assert matches(device_ids=[home.device_id])
+    assert not matches(device_ids=["other"])
+    assert not matches(device_id_exclude=[home.device_id])
+    assert matches(device_id_exclude=["other"])
+
+    home.update_switch(area_id=home.other_area_id)
+    assert matches(area_ids=[home.other_area_id])
+    assert not matches(area_ids=[home.area_id])
+
+
+@pytest.mark.parametrize(
+    ("pattern", "matches"), [("relay", True), ("garage*", True), ("kitchen*", False)]
+)
+async def test_name_pattern_matches_the_own_and_the_displayed_name(hass, pattern, matches):
+    home = Home(hass, original_name="Relay", has_entity_name=True)
+    hass.states.async_set(home.switch, "on", {"friendly_name": "Garage module Relay"})
+    rule = Rule(domains=["switch"], name_pattern=pattern)
+    assert matching.entity_matches_rule(hass, rule, home.switch) is matches
