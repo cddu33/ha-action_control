@@ -55,11 +55,15 @@ integration). For each rule you have configured, on a matching call it:
      `change_attribute` at all — a plain open/close cover with no position
      feedback, for instance — there is nothing that could ever "change", so
      the rule falls back to Delay mode automatically instead of waiting out
-     the full timeout every single time.
+     the full timeout every single time. A call that asks for a position
+     (`set_cover_position`) is satisfied at once if the cover is already
+     within 2 % of it, or within the tolerance set on that attribute;
+     otherwise it only has to start moving, not to arrive.
 5. **On persistent failure**, if escalation is enabled and its cooldown
    has elapsed: runs the configured recovery action, arms the cooldown,
    waits `escalation_replay_delay` seconds, then replays the original
-   command once more.
+   command once more. Other entities of the rule that fail in the meantime
+   wait for that same recovery and are replayed after it too.
 6. **Notifies** you (persistent notification and/or a `notify.*` service)
    with what was expected vs. what was actually observed.
 
@@ -81,7 +85,7 @@ flowchart TD
     I -->|no| J{"Retries left?"}
     J -->|yes| K["Re-issue the command<br/>delay grows per backoff mode"]
     K --> F
-    J -->|no| L{"Escalation on,<br/>cooldown elapsed?"}
+    J -->|no| L{"Escalation on, and cooldown elapsed<br/>or recovery under way?"}
     L -->|no| FAIL["failed"]
     L -->|yes| M["Run the recovery action"]
     M --> N{"Verify it?"}
@@ -230,7 +234,7 @@ flight and resets the status sensors to `idle`.
 | Domains | One or more domains this rule watches (e.g. `light`, `switch`, `cover`). Required. The picker lists the domains currently present in your instance, translated, and also accepts a domain typed by hand. |
 | Services | Services within those domains to watch (e.g. `turn_on`). Suggestions cover every service of the chosen domains. Leave empty to watch every service in those domains. |
 | Entity ID pattern | Optional glob pattern (e.g. `cover.volet_*`) the `entity_id` must match. Case-sensitive. |
-| Friendly name pattern | Optional glob pattern matched against the entity's name, case-insensitively. |
+| Friendly name pattern | Optional glob pattern matched against the entity's own name or the name shown in the UI (device name included), case-insensitively. |
 | Areas / Labels / Devices | Optional filters — an entity matches if it (or its device) belongs to one of the selected areas/labels/devices. |
 | Exclude some entities or devices | Off skips the **Exclusion** section entirely; unticking it on an existing rule also clears what that rule excluded. |
 
@@ -310,7 +314,9 @@ Only asked for when *Run a recovery action* is ticked.
 
 The cooldown is armed *before* the recovery action runs, and it survives a
 restart, so entities failing at the same moment cannot fire the action
-several times over. Escalation enabled without a configured action does
+several times over: they wait for the one under way, then each replays its
+own command. An entity failing once it is over, during the cooldown, is
+reported as `failed`. Escalation enabled without a configured action does
 nothing and is logged as a warning.
 
 ### Recovery check

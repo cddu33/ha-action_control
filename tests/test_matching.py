@@ -303,6 +303,22 @@ async def test_label_set_on_an_area_reaches_its_entities(hass):
     assert matching.resolve_target_entities(hass, {"label_id": label.label_id}) == {entity_id}
 
 
+async def test_name_pattern_matches_the_own_and_the_displayed_name(hass):
+    entity_id, _, _ = _registry_switch(
+        hass, "relay", original_name="Relay", has_entity_name=True
+    )
+    hass.states.async_set(entity_id, "on", {"friendly_name": "Garage module Relay"})
+
+    def matches(pattern):
+        return matching.entity_matches_rule(
+            hass, Rule(domains=["switch"], name_pattern=pattern), entity_id
+        )
+
+    assert matches("relay")
+    assert matches("garage*")
+    assert not matches("kitchen*")
+
+
 async def test_entity_ids_are_read_as_home_assistant_does(hass):
     hass.states.async_set("light.a", "on")
     hass.states.async_set("switch.b", "on")

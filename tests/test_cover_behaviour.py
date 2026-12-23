@@ -96,3 +96,34 @@ async def test_a_cover_stopped_or_repositioned_is_not_closed_again(hass, service
     await hass.async_block_till_done()
 
     assert len(closes) == 1
+
+
+@pytest.mark.parametrize(
+    ("position", "outcome", "expected", "calls"),
+    [
+        (20, ("closing", 95), RuleStatus.OK, 1),  # starts moving: enough
+        (20, None, RuleStatus.FAILED, 2),  # stays put
+        (99, None, RuleStatus.OK, 1),  # already there, give or take
+    ],
+)
+async def test_set_position_is_verified_in_movement_mode(hass, position, outcome, expected, calls):
+    status = await _setup(hass)
+    hass.states.async_set(COVER, "open", {"current_position": 100})
+    made = _register(hass, "set_cover_position", outcome)
+
+    await _call(hass, "set_cover_position", position=position)
+    await hass.async_block_till_done()
+
+    assert status().status is expected
+    assert len(made) == calls
+
+
+async def test_set_position_without_position_feedback_is_not_a_failure(hass):
+    status = await _setup(hass, check_delay=0, retry_delay=0)
+    hass.states.async_set(COVER, "open")
+    _register(hass, "set_cover_position")
+
+    await _call(hass, "set_cover_position", position=20)
+    await hass.async_block_till_done()
+
+    assert status().status is RuleStatus.OK

@@ -164,12 +164,20 @@ def _entity_device_id(hass: HomeAssistant, entity_id: str) -> str | None:
     return entry.device_id if entry is not None else None
 
 
-def _entity_name(hass: HomeAssistant, entity_id: str) -> str:
+def _entity_names(hass: HomeAssistant, entity_id: str) -> set[str]:
+    """The names an entity goes by: its own, and the one the UI displays.
+
+    They differ for an entity named after its device: "Relay" on its own,
+    "Garage module Relay" on screen.
+    """
+    names: set[str] = set()
     entry = er.async_get(hass).async_get(entity_id)
-    if entry is not None and (entry.name or entry.original_name):
-        return entry.name or entry.original_name or entity_id
+    if entry is not None and (name := entry.name or entry.original_name):
+        names.add(name)
     state = hass.states.get(entity_id)
-    return state.name if state is not None else entity_id
+    if state is not None:
+        names.add(state.name)
+    return names or {entity_id}
 
 
 def entity_matches_rule(hass: HomeAssistant, rule: Rule, entity_id: str) -> bool:
@@ -200,8 +208,10 @@ def entity_matches_rule(hass: HomeAssistant, rule: Rule, entity_id: str) -> bool
         return False
 
     if rule.name_pattern:
-        name = _entity_name(hass, entity_id)
-        if not fnmatchcase(name.lower(), rule.name_pattern.lower()):
+        pattern = rule.name_pattern.lower()
+        if not any(
+            fnmatchcase(name.lower(), pattern) for name in _entity_names(hass, entity_id)
+        ):
             return False
 
     if rule.area_ids and _entity_area_id(hass, entity_id) not in rule.area_ids:

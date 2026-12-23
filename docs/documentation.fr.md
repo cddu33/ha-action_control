@@ -59,11 +59,16 @@ correspondant :
      rapporté `change_attribute` du tout — un volet ouvrir/fermer sans
      retour de position, par exemple — rien ne peut jamais « changer », donc
      la règle retombe automatiquement sur le mode Délais plutôt que
-     d'attendre le délai complet à chaque fois.
+     d'attendre le délai complet à chaque fois. Un appel qui demande une
+     position (`set_cover_position`) est satisfait d'emblée si le volet en
+     est déjà à 2 % près, ou dans la tolérance définie sur cet attribut ;
+     sinon il lui suffit de se mettre en mouvement, pas d'arriver.
 5. **En cas d'échec persistant**, si l'escalade est activée et que son
    délai de recharge est écoulé : exécute l'action de secours configurée,
    arme le délai de recharge, attend `escalation_replay_delay` secondes,
-   puis rejoue une dernière fois la commande d'origine.
+   puis rejoue une dernière fois la commande d'origine. Les autres entités
+   de la règle qui échouent entre-temps attendent ce même secours et sont
+   rejouées après lui elles aussi.
 6. **Notifie** (notification persistante et/ou service `notify.*`) en
    précisant ce qui était attendu par rapport à ce qui a été observé.
 
@@ -85,7 +90,7 @@ flowchart TD
     I -->|non| J{"Relances restantes ?"}
     J -->|oui| K["Réémission de la commande<br/>délai selon le mode de backoff"]
     K --> F
-    J -->|non| L{"Escalade activée,<br/>recharge écoulée ?"}
+    J -->|non| L{"Escalade activée, et recharge écoulée<br/>ou secours en cours ?"}
     L -->|non| FAIL["failed"]
     L -->|oui| M["Exécution de l'action de secours"]
     M --> N{"La vérifier ?"}
@@ -242,7 +247,7 @@ de statut sur `idle`.
 | Domaines | Un ou plusieurs domaines surveillés par cette règle (ex. `light`, `switch`, `cover`). Obligatoire. La liste propose les domaines réellement présents dans votre instance, traduits, et accepte aussi un domaine saisi à la main. |
 | Services | Services surveillés dans ces domaines (ex. `turn_on`). Les suggestions correspondent à tous les services des domaines choisis. Laisser vide pour surveiller tous les services de ces domaines. |
 | Motif d'entity_id | Motif glob optionnel (ex. `cover.volet_*`) que l'`entity_id` doit respecter. Sensible à la casse. |
-| Motif de nom convivial | Motif glob optionnel comparé au nom de l'entité, sans tenir compte de la casse. |
+| Motif de nom convivial | Motif glob optionnel comparé au nom propre de l'entité ou au nom affiché dans l'interface (nom de l'appareil compris), sans tenir compte de la casse. |
 | Pièces / Étiquettes / Appareils | Filtres optionnels — une entité correspond si elle (ou son appareil) appartient à une des pièces/étiquettes/appareils sélectionnés. |
 | Exclure des entités ou des appareils | Décoché, la section **Exclusion** est entièrement sautée ; le décocher sur une règle existante efface aussi ce qu'elle excluait. |
 
@@ -328,7 +333,10 @@ Demandée uniquement si *Déclencher une action de secours* est coché.
 
 Le délai de recharge est armé *avant* l'exécution de l'action de secours,
 et il survit à un redémarrage : des entités qui échouent au même moment ne
-peuvent donc pas déclencher l'action plusieurs fois. Une escalade activée
+peuvent donc pas déclencher l'action plusieurs fois. Elles attendent celle
+en cours, puis chacune rejoue sa propre commande. Une entité qui échoue une
+fois le secours terminé, pendant le délai de recharge, est signalée
+`failed`. Une escalade activée
 sans action configurée ne fait rien et est journalisée en avertissement.
 
 ### Contrôle du secours

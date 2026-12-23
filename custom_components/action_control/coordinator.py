@@ -49,6 +49,8 @@ class ActionControlEngine:
         self._run_tokens: dict[tuple[str, str], int] = {}
         self._tasks: set[asyncio.Task] = set()
         self._runs: dict[tuple[str, str], asyncio.Task] = {}
+        # rule_id -> the recovery under way, shared by its failing entities.
+        self.recoveries: dict[str, watchdog.Recovery] = {}
         self._unsub_listener: callback | None = None
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self._save_pending = False
@@ -322,7 +324,11 @@ class ActionControlEngine:
                     )
                     continue
                 expected_state, expected_attrs = comparator.compute_expected(
-                    domain, service, service_data, rule.attributes_to_check, current_state
+                    domain,
+                    service,
+                    service_data,
+                    watchdog.attributes_to_check(rule, current_state),
+                    current_state,
                 )
                 _LOGGER.debug(
                     "Rule '%s': watching %s after %s.%s (expected_state=%s, expected_attrs=%s)",

@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions match
 the published GitHub releases — which is what HACS offers users as an update.
 
+## [0.8.0]
+
+### Changed
+- **Entities failing together are all replayed after the recovery action.**
+  Only the first one was: the others hit the cooldown it had just armed and
+  were reported `failed`, their command lost even though the gateway was
+  back. They now wait for the recovery under way, then each replays its own
+  command — so expect more commands right after a gateway restart, and
+  `escalated` where those entities used to read `failed`.
+- **`set_cover_position` / `set_valve_position` are verified in movement
+  mode.** The cover preset reported `ok` without checking anything. The
+  cover must now start moving, unless it is already within 2 % of the
+  requested position (or the tolerance set on the attribute). To check that
+  it arrives, use delay mode.
+- **The friendly name pattern also matches the name shown in the UI**,
+  device name included: `garage*` finds "Garage module Relay". **Check your
+  rules that use this filter: they may now cover more entities.**
+
+### Tests
+- The simulated-device benches share their setup, and near-identical tests
+  are parametrized.
+
 ## [0.7.1]
 
 A review of the whole engine against Home Assistant's own behaviour.

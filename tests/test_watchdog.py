@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 import pytest
 from homeassistant.core import ServiceCall
@@ -1030,3 +1031,64 @@ async def test_retries_are_counted_but_not_notified_by_default(hass):
 
     assert not any(n["notification_id"].endswith("_retry") for n in notifications)
     assert engine.retry_counts[rule.rule_id] == {"light.kitchen": 2}
+
+
+async def _fail_two_covers(hass, **overrides) -> tuple[Any, list[str], list[ServiceCall]]:
+    """Two covers of one rule that never answer, and a slow recovery action."""
+    rule = make_cover_rule(
+        wait_for_change=False, check_delay=0, retries=0, notify_persistent=False, **overrides
+    )
+    engine = await _setup(hass, make_entry(rule))
+    opened: list[str] = []
+    restarts: list[ServiceCall] = []
+
+    async def _restart(call: ServiceCall) -> None:
+        restarts.append(call)
+        await asyncio.sleep(0.05)
+
+    async def _open(call: ServiceCall) -> None:
+        target = call.data["entity_id"]
+        opened.extend([target] if isinstance(target, str) else target)
+
+    hass.services.async_register("cover", "open_cover", _open)
+    hass.services.async_register("cover", "close_cover", lambda call: None)
+    hass.services.async_register("script", "restart_gateway", _restart)
+    covers = ["cover.volet_salon", "cover.volet_cuisine"]
+    for entity_id in covers:
+        hass.states.async_set(entity_id, "closed")
+    await hass.services.async_call("cover", "open_cover", {"entity_id": covers}, blocking=True)
+    await _wait_until(lambda: restarts)
+    opened.clear()
+    return engine, opened, restarts
+
+
+async def test_entities_failing_together_are_all_replayed_after_one_recovery(hass):
+    engine, opened, restarts = await _fail_two_covers(hass, escalation_replay_delay=0.05)
+    await hass.async_block_till_done()
+
+    assert len(restarts) == 1
+    assert sorted(opened) == ["cover.volet_cuisine", "cover.volet_salon"]
+    assert next(iter(engine.rule_status.values())).status is RuleStatus.ESCALATED
+    assert not engine.recoveries
+
+
+async def test_a_newer_command_leaves_the_shared_recovery_to_the_other_entity(hass):
+    engine, opened, restarts = await _fail_two_covers(hass, escalation_replay_delay=0.1)
+    await hass.services.async_call(
+        "cover", "close_cover", {"entity_id": "cover.volet_salon"}, blocking=True
+    )
+    await hass.async_block_till_done()
+
+    assert len(restarts) == 1
+    assert opened == ["cover.volet_cuisine"]
+
+
+async def test_unloading_drops_a_recovery_nobody_waits_for_any_more(hass):
+    engine, opened, _ = await _fail_two_covers(hass, escalation_replay_delay=60)
+    recovery = next(iter(engine.recoveries.values()))
+    await engine.async_unload()
+    await asyncio.sleep(0)
+
+    assert recovery.task.cancelled()
+    assert not engine.recoveries
+    assert opened == []
