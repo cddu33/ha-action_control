@@ -22,6 +22,9 @@ DEFAULT_RETRIES = 2
 DEFAULT_RETRY_DELAY = 2.0
 DEFAULT_CHECK_DELAY = 2.0
 DEFAULT_CHANGE_TIMEOUT = 45.0
+# Movement mode: how close to the requested value counts as already there,
+# unless the rule sets its own tolerance. Motors ignore a 1 % move.
+DEFAULT_CHANGE_TOLERANCE = 2.0
 DEFAULT_ESCALATION_COOLDOWN = 300.0
 DEFAULT_ESCALATION_REPLAY_DELAY = 90.0
 

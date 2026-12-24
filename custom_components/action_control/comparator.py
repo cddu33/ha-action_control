@@ -7,6 +7,7 @@ not a single value, so transitional states like "opening" still pass.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -211,12 +212,11 @@ def _adjust_light_on(
 
     if "color_temp" not in modes:
         expected.pop("color_temp_kelvin", None)
-    elif isinstance(expected.get("color_temp_kelvin"), (int, float)):
+    elif (kelvin := _as_number(expected.get("color_temp_kelvin"))) is not None:
         # A light only goes as warm or as cold as it can; asking beyond its
         # range lands on the nearest end of it.
         low = attributes.get("min_color_temp_kelvin")
         high = attributes.get("max_color_temp_kelvin")
-        kelvin = expected["color_temp_kelvin"]
         if isinstance(low, (int, float)):
             kelvin = max(kelvin, low)
         if isinstance(high, (int, float)):
@@ -328,6 +328,21 @@ def _rounded_xy(xy: tuple[float, float]) -> list[float]:
     return [round(xy[0], 4), round(xy[1], 4)]
 
 
+def _as_number(value: Any) -> int | float | None:
+    """A number, also when written as text: `brightness: "200"` in YAML.
+
+    The event carries the data before the service schema converts it.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
 def _is_negative(value: Any) -> bool:
     try:
         return float(value) < 0
@@ -382,11 +397,40 @@ def _values_match(expected: Any, actual: Any, tolerance: float) -> bool:
             _values_match(exp_item, act_item, tolerance)
             for exp_item, act_item in zip(expected, actual, strict=True)
         )
+    if isinstance(expected, str) and isinstance(actual, (int, float)):
+        expected = _as_number(expected)
+        if expected is None:
+            return False
     if isinstance(expected, (int, float)) and not isinstance(expected, bool):
         if isinstance(actual, bool) or not isinstance(actual, (int, float)):
             return False
         return abs(float(expected) - float(actual)) <= tolerance
     return expected == actual
+
+
+def _fan_speed_match(expected: Any, actual: State, tolerance: float) -> bool:
+    """Compare a fan's percentage, given that it only has so many speeds.
+
+    50 % sent to a three-speed fan lands on 33 or 66 depending on how its
+    integration rounds. A percentage that is one of the fan's own speeds gets
+    no such leeway, and neither does a fan that stayed off.
+    """
+    value = actual.attributes.get("percentage")
+    if _values_match(expected, value, tolerance):
+        return True
+    step = _as_number(actual.attributes.get("percentage_step"))
+    requested = _as_number(expected)
+    if not step or step <= 0 or not requested or requested <= 0:
+        return False
+    speed = requested / step
+    # Percentages are reported as integers: within 1 % is the same speed.
+    if abs(round(speed) * step - requested) <= 1:
+        return _values_match(round(speed) * step, value, max(tolerance, 1))
+    return any(
+        _values_match(index * step, value, 1)
+        for index in (math.floor(speed), math.ceil(speed))
+        if index > 0
+    )
 
 
 def compare(
@@ -419,6 +463,8 @@ def compare(
             )
         elif attr == "xy_color":
             matched = _xy_match(expected, actual_value, max(tolerance, LIGHT_XY_TOLERANCE))
+        elif attr == "percentage" and actual.domain == "fan":
+            matched = _fan_speed_match(expected, actual, tolerance)
         else:
             matched = _values_match(expected, actual_value, tolerance)
         if not matched:

@@ -32,7 +32,7 @@ from homeassistant.helpers.selector import (
 
 from . import const as c
 from .domain_defaults import DOMAIN_PRESETS
-from .models import Rule
+from .models import Rule, now_iso
 
 
 def _parse_tolerances(text: str | None) -> tuple[dict[str, float], list[str]]:
@@ -622,9 +622,9 @@ class ActionControlOptionsFlow(OptionsFlow):
     ) -> Any:
         errors: dict[str, str] = {}
         tolerances_text: str | None = None
-        movement = (
-            self._draft.get(c.CONF_VERIFICATION_MODE) == c.VERIFICATION_MODE_MOVEMENT
-        )
+        # The stored field, not the wizard-only verification_mode: a draft
+        # loaded off an existing rule does not have the latter.
+        movement = bool(self._draft.get(c.CONF_WAIT_FOR_CHANGE))
 
         if user_input is not None:
             tolerances, invalid = _parse_tolerances(user_input.get(c.CONF_TOLERANCES))
@@ -856,7 +856,14 @@ class ActionControlOptionsFlow(OptionsFlow):
     def _finalize_rule(self) -> Any:
         rule_id = self._editing_rule_id
         if rule_id and rule_id in self._rules:
-            rule = Rule.from_dict({**self._rules[rule_id], **self._draft, c.CONF_RULE_ID: rule_id})
+            rule = Rule.from_dict(
+                {
+                    **self._rules[rule_id],
+                    **self._draft,
+                    c.CONF_RULE_ID: rule_id,
+                    c.CONF_UPDATED_AT: now_iso(),
+                }
+            )
         else:
             rule = Rule.from_dict(self._draft)
         self._rules[rule.rule_id] = rule.to_dict()

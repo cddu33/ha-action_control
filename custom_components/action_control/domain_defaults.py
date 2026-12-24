@@ -108,11 +108,24 @@ SERVICE_EXPECTED_STATES: dict[tuple[str, str], frozenset[str]] = {
     # idle/playing/paused/buffering depending on the integration, and a
     # strict "on" would make most real players fail every single time.
     ("media_player", "turn_on"): frozenset({"on", "idle", "playing", "paused", "buffering"}),
-    ("media_player", "turn_off"): frozenset({"off"}),
+    # Some players still report the deprecated "standby" once turned off.
+    ("media_player", "turn_off"): frozenset({"off", "standby"}),
     ("media_player", "media_play"): frozenset({"playing", "buffering"}),
     ("media_player", "media_pause"): frozenset({"paused"}),
     ("media_player", "media_stop"): frozenset({"idle"}),
 }
+
+# Calls that imply no particular state but still overrule an earlier command: a
+# cover stopped by hand must not be closed again by the check that was waiting
+# for it to close.
+OVERRIDING_SERVICES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("cover", "stop_cover"),
+        ("cover", "set_cover_position"),
+        ("valve", "stop_valve"),
+        ("valve", "set_valve_position"),
+    }
+)
 
 # On/off services, only applied to ON_OFF_DOMAINS.
 ON_OFF_SERVICE_STATES: dict[str, frozenset[str]] = {

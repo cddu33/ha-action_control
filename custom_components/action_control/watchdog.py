@@ -10,15 +10,22 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.core import Event, HomeAssistant, State
+from homeassistant.core import Event, HomeAssistant, State, callback
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.script import Script, async_validate_actions_config
 
 from . import comparator, messages
-from .const import DOMAIN, MAX_RETRY_DELAY, RETRY_BACKOFF_EXPONENTIAL, RETRY_BACKOFF_LINEAR
+from .const import (
+    DEFAULT_CHANGE_TOLERANCE,
+    DOMAIN,
+    MAX_RETRY_DELAY,
+    RETRY_BACKOFF_EXPONENTIAL,
+    RETRY_BACKOFF_LINEAR,
+)
 from .domain_defaults import TOGGLE_OPEN_CLOSE_DOMAINS
 from .models import ComparisonResult, Mismatch, Rule, RuleRunStatus, RuleStatus
 
@@ -74,19 +81,55 @@ def _attribute_is_tracked(state: State | None, attribute: str) -> bool:
     return state is not None and attribute in state.attributes
 
 
+def attributes_to_check(rule: Rule, state: State | None) -> list[str]:
+    """The rule's attributes, plus the one movement mode watches.
+
+    A call that only sets that attribute (set_cover_position) implies no
+    state: with nothing expected it would pass without being verified.
+    """
+    attribute = rule.change_attribute
+    if (
+        rule.wait_for_change
+        and attribute
+        and attribute not in rule.attributes_to_check
+        and _attribute_is_tracked(state, attribute)
+    ):
+        return [*rule.attributes_to_check, attribute]
+    return rule.attributes_to_check
+
+
+def _tolerances(rule: Rule) -> dict[str, float]:
+    if rule.wait_for_change and rule.change_attribute:
+        return {rule.change_attribute: DEFAULT_CHANGE_TOLERANCE, **rule.tolerances}
+    return rule.tolerances
+
+
 async def _wait_for_attribute_change(
     hass: HomeAssistant, entity_id: str, attribute: str, baseline: Any, timeout: float
 ) -> bool:
-    """Wait until `attribute` differs from `baseline`. Return False on timeout."""
+    """Wait until `attribute` differs from `baseline`. Return False on timeout.
+
+    The attribute going away is not a change: an entity turning unavailable
+    loses all of them, and that is a failure rather than a movement.
+    """
     changed = asyncio.Event()
 
+    def _has_changed(state: State | None) -> bool:
+        value = state.attributes.get(attribute) if state is not None else None
+        return value is not None and value != baseline
+
+    # Without @callback Home Assistant runs this in a worker thread, from
+    # where an asyncio.Event must not be set.
+    @callback
     def _on_change(event: Event) -> None:
-        new_state: State | None = event.data.get("new_state")
-        if new_state is not None and new_state.attributes.get(attribute) != baseline:
+        if _has_changed(event.data.get("new_state")):
             changed.set()
 
     unsub = async_track_state_change_event(hass, [entity_id], _on_change)
     try:
+        # A retry can move the entity before this starts listening.
+        if _has_changed(hass.states.get(entity_id)):
+            return True
         await asyncio.wait_for(changed.wait(), timeout=timeout)
         return True
     except TimeoutError:
@@ -169,7 +212,11 @@ async def _run_escalation(
     async def _run() -> None:
         validated = await async_validate_actions_config(hass, rule.escalation_action)
         script = Script(hass, validated, f"{DOMAIN}_{rule.rule_id}_escalation", DOMAIN)
-        await script.async_run(context=engine.contexts.new_context())
+        # Held for as long as the action runs: one that waits several minutes
+        # before switching a gateway back on must not have that call taken for
+        # the user's.
+        with engine.contexts.hold() as ctx:
+            await script.async_run(context=ctx)
 
     # Shielded: a newer command cancels the run that started the recovery
     # action, but stopping that action halfway -- a gateway switched off and
@@ -225,6 +272,65 @@ async def _verify_escalation(
             rule.escalation_check_state,
             attempt,
         )
+
+
+@dataclass(slots=True, eq=False)
+class Recovery:
+    """A recovery under way, and how many failing entities wait for it."""
+
+    task: asyncio.Task[None]
+    waiters: int = 0
+
+
+async def _recover(engine: ActionControlEngine, hass: HomeAssistant, rule: Rule) -> None:
+    """Run the recovery action, verify it, and leave it time to take effect."""
+    ran = await _run_escalation(engine, hass, rule)
+    # Both halves are needed: rules saved before the state became
+    # mandatory can carry an entity with no state to compare it to,
+    # and that check could only ever fail -- re-running the recovery
+    # action for nothing. Nor is there anything to verify if the
+    # action itself never ran.
+    if ran and rule.escalation_check_entity_id and rule.escalation_check_state:
+        await _verify_escalation(engine, hass, rule)
+    await asyncio.sleep(rule.escalation_replay_delay)
+
+
+async def _join_recovery(
+    engine: ActionControlEngine, hass: HomeAssistant, rule: Rule
+) -> bool:
+    """Wait for the rule's recovery, starting it if needed and allowed.
+
+    Entities failing together share one: the first starts it, the others wait
+    for it, and each then replays its own command. Return False when there is
+    none under way and the cooldown forbids a new one.
+    """
+    recovery = engine.recoveries.get(rule.rule_id)
+    if recovery is None or recovery.task.done():
+        if not engine.escalation_ready(rule.rule_id):
+            return False
+        # Armed before running the action: entities failing together must
+        # not each fire the recovery action.
+        engine.arm_escalation_cooldown(rule.rule_id, rule.escalation_cooldown)
+        recovery = Recovery(
+            hass.async_create_task(
+                _recover(engine, hass, rule), f"{DOMAIN}_{rule.rule_id}_recovery"
+            )
+        )
+        engine.recoveries[rule.rule_id] = recovery
+    recovery.waiters += 1
+    try:
+        # Shielded: a newer command for one entity must not take the
+        # recovery away from the others.
+        await asyncio.shield(recovery.task)
+    finally:
+        recovery.waiters -= 1
+        if not recovery.waiters:
+            # Nobody left to replay anything: stop checking and waiting. The
+            # action itself, if still running, is left to finish.
+            recovery.task.cancel()
+            if engine.recoveries.get(rule.rule_id) is recovery:
+                del engine.recoveries[rule.rule_id]
+    return True
 
 
 def _format_message(
@@ -354,6 +460,7 @@ async def async_run_watchdog(
     # queued behind a still-running check for the same (rule, entity).
     started_at = time.monotonic()
     lock = engine.lock_for(rule.rule_id, entity_id)
+    tolerances = _tolerances(rule)
 
     def _superseded() -> bool:
         """True once a newer command for this entity has been dispatched."""
@@ -390,7 +497,7 @@ async def async_run_watchdog(
         # Early exit: already satisfied right when the event fired (no-op
         # command, or the target integration already applied it instantly).
         result = comparator.compare(
-            expected_state, expected_attributes, rule.tolerances, hass.states.get(entity_id)
+            expected_state, expected_attributes, tolerances, hass.states.get(entity_id)
         )
         if result.ok:
             _LOGGER.debug(
@@ -500,7 +607,7 @@ async def async_run_watchdog(
             attempt = 0
             final_state = hass.states.get(entity_id)
             result = comparator.compare(
-                expected_state, expected_attributes, rule.tolerances, final_state
+                expected_state, expected_attributes, tolerances, final_state
             )
             while not result.ok and attempt < rule.retries:
                 if _superseded():
@@ -535,7 +642,7 @@ async def async_run_watchdog(
                 )
                 final_state = hass.states.get(entity_id)
                 result = comparator.compare(
-                    expected_state, expected_attributes, rule.tolerances, final_state
+                    expected_state, expected_attributes, tolerances, final_state
                 )
             if result.ok:
                 if attempt:
@@ -569,25 +676,12 @@ async def async_run_watchdog(
         # Verification failed after all retries (or no movement detected).
         escalated = False
         can_escalate = rule.escalation_enabled and bool(rule.escalation_action)
-        if can_escalate and engine.escalation_ready(rule.rule_id):
-            escalated = True
-            # Armed before running the action: entities failing together must
-            # not each fire the recovery action.
-            engine.arm_escalation_cooldown(rule.rule_id, rule.escalation_cooldown)
+        if can_escalate:
             _LOGGER.debug(
-                "Rule '%s': retries exhausted for %s, running escalation action",
-                rule.name,
-                entity_id,
+                "Rule '%s': retries exhausted for %s, escalating", rule.name, entity_id
             )
-            ran = await _run_escalation(engine, hass, rule)
-            # Both halves are needed: rules saved before the state became
-            # mandatory can carry an entity with no state to compare it to,
-            # and that check could only ever fail -- re-running the recovery
-            # action for nothing. Nor is there anything to verify if the
-            # action itself never ran.
-            if ran and rule.escalation_check_entity_id and rule.escalation_check_state:
-                await _verify_escalation(engine, hass, rule)
-            await asyncio.sleep(rule.escalation_replay_delay)
+            escalated = await _join_recovery(engine, hass, rule)
+        if escalated:
             _LOGGER.debug(
                 "Rule '%s': replaying %s.%s on %s after escalation",
                 rule.name,
@@ -612,9 +706,13 @@ async def async_run_watchdog(
 
         final_state = hass.states.get(entity_id)
         result = comparator.compare(
-            expected_state, expected_attributes, rule.tolerances, final_state
+            expected_state, expected_attributes, tolerances, final_state
         )
         if no_movement_mismatch is not None:
+            # It says more than "expected 20, actual 100" on the same attribute.
+            result.mismatches = [
+                m for m in result.mismatches if m.attribute != rule.change_attribute
+            ]
             result.mismatches.append(no_movement_mismatch)
             result.ok = False
         texts = messages.texts_for(hass)

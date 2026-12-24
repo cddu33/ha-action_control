@@ -20,6 +20,7 @@ from homeassistant.helpers.storage import Store
 from . import comparator, matching, watchdog
 from .const import CONF_GLOBAL_ENABLED, DOMAIN, ISSUE_STALE_TARGET, OPT_GLOBAL, OPT_RULES
 from .context_registry import SelfIssuedContexts
+from .domain_defaults import OVERRIDING_SERVICES
 from .models import Rule, RuleRunStatus, RuleStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,8 +49,11 @@ class ActionControlEngine:
         self._run_tokens: dict[tuple[str, str], int] = {}
         self._tasks: set[asyncio.Task] = set()
         self._runs: dict[tuple[str, str], asyncio.Task] = {}
+        # rule_id -> the recovery under way, shared by its failing entities.
+        self.recoveries: dict[str, watchdog.Recovery] = {}
         self._unsub_listener: callback | None = None
         self._store: Store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
+        self._save_pending = False
         self.load_rules()
 
     def load_rules(self) -> None:
@@ -120,14 +124,16 @@ class ActionControlEngine:
         A rule watching only light.turn_on still has to drop its check when
         the light is turned off: it would otherwise report the light as
         failing -- and retry, switching it back on. Only a call that sets
-        the entity's state counts; one that merely tweaks it does not.
+        the entity's state counts, or one that stops or repositions a cover
+        or valve; one that merely tweaks the entity does not.
         """
         for key in list(self._runs):
             rule_id, entity_id = key
             if entity_id not in entities or entity_id.split(".", 1)[0] != domain:
                 continue
             state = self.hass.states.get(entity_id)
-            if comparator.expected_states_for(domain, service, state) is None:
+            overrides = (domain, service) in OVERRIDING_SERVICES
+            if not overrides and comparator.expected_states_for(domain, service, state) is None:
                 continue
             if self._cancel_run(key):
                 rule = self.rules.get(rule_id)
@@ -150,26 +156,31 @@ class ActionControlEngine:
 
     def arm_escalation_cooldown(self, rule_id: str, seconds: float) -> None:
         self._escalation_cooldowns[rule_id] = time.time() + seconds
-        self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
+        self._schedule_save()
 
     def clear_escalation_cooldown(self, rule_id: str) -> None:
         if self._escalation_cooldowns.pop(rule_id, None) is not None:
-            self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
+            self._schedule_save()
 
     def count_retry(self, rule_id: str, entity_id: str) -> int:
         """Record one more retry for (rule, entity) and return the new count."""
         counts = self.retry_counts.setdefault(rule_id, {})
         counts[entity_id] = counts.get(entity_id, 0) + 1
-        self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
+        self._schedule_save()
         async_dispatcher_send(self.hass, SIGNAL_RULE_UPDATE, rule_id)
         return counts[entity_id]
 
     def reset_retry_count(self, rule_id: str) -> None:
         if self.retry_counts.pop(rule_id, None) is not None:
-            self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
+            self._schedule_save()
             async_dispatcher_send(self.hass, SIGNAL_RULE_UPDATE, rule_id)
 
+    def _schedule_save(self) -> None:
+        self._save_pending = True
+        self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
+
     def _data_to_save(self) -> dict[str, Any]:
+        self._save_pending = False
         now = time.time()
         return {
             "cooldowns": {
@@ -189,6 +200,14 @@ class ActionControlEngine:
         area_reg = ar.async_get(self.hass)
         dev_reg = dr.async_get(self.hass)
         label_reg = lr.async_get(self.hass)
+        prefix = f"{ISSUE_STALE_TARGET}_"
+        for domain, issue_id in list(ir.async_get(self.hass).issues):
+            if (
+                domain == DOMAIN
+                and issue_id.startswith(prefix)
+                and issue_id.removeprefix(prefix) not in self.rules
+            ):
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
         for rule in self.rules.values():
             missing = (
                 any(area_reg.async_get_area(a) is None for a in rule.area_ids)
@@ -237,6 +256,10 @@ class ActionControlEngine:
             task.cancel()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        # A reload (any rule edit) reads the file back right away: left to its
+        # delay, the save would come too late and lose the latest cooldown.
+        if self._save_pending:
+            await self._store.async_save(self._data_to_save())
 
     @callback
     def _handle_call_service(self, event: Event) -> None:
@@ -279,7 +302,7 @@ class ActionControlEngine:
         # "toggle" call's expected outcome is derived from the state as it
         # was the instant the event fired -- not from a state that may have
         # already changed by the time an async-scheduled task got to run.
-        entities = matching.resolve_target_entities(self.hass, service_data)
+        entities = matching.resolve_target_entities(self.hass, service_data, domain)
         # Before the matching rules start their own: a check whose rule does
         # not watch this service must still give way to it.
         if self._runs:
@@ -301,7 +324,11 @@ class ActionControlEngine:
                     )
                     continue
                 expected_state, expected_attrs = comparator.compute_expected(
-                    domain, service, service_data, rule.attributes_to_check, current_state
+                    domain,
+                    service,
+                    service_data,
+                    watchdog.attributes_to_check(rule, current_state),
+                    current_state,
                 )
                 _LOGGER.debug(
                     "Rule '%s': watching %s after %s.%s (expected_state=%s, expected_attrs=%s)",

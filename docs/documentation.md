@@ -25,7 +25,11 @@ integration). For each rule you have configured, on a matching call it:
    device and area registries, then keeps only the entities that also pass
    the rule's own filters (domain, patterns, areas, labels, devices).
    Disabled entities, and entities with no state at all, are skipped: they
-   could only ever fail the check.
+   could only ever fail the check. As in Home Assistant itself, targeting a
+   device, an area or a floor leaves out hidden entities and configuration/
+   diagnostic ones (a child lock, a status LED), and an entity given an area
+   of its own no longer follows its device's. `entity_id: all` means every
+   entity of the called domain.
 2. **Computes what to expect** — the state the service implies, plus the
    attributes the call actually carried. This happens synchronously, in
    the event callback itself, so a `toggle` is judged against the state as
@@ -44,18 +48,22 @@ integration). For each rule you have configured, on a matching call it:
    - **Movement mode** (`wait_for_change`, the default for covers):
      instead of comparing a snapshot after a fixed delay, waits up to
      `change_timeout` seconds for `change_attribute` to actually start
-     changing. If it doesn't, that is the failure — the command is
+     changing (an entity turning unavailable is not a change). If it doesn't, that is the failure — the command is
      re-issued and the wait starts over, up to `retries` times.
      `retry_delay` is not used in this mode; worst case:
      `(retries + 1) × change_timeout`. If the entity has never reported
      `change_attribute` at all — a plain open/close cover with no position
      feedback, for instance — there is nothing that could ever "change", so
      the rule falls back to Delay mode automatically instead of waiting out
-     the full timeout every single time.
+     the full timeout every single time. A call that asks for a position
+     (`set_cover_position`) is satisfied at once if the cover is already
+     within 2 % of it, or within the tolerance set on that attribute;
+     otherwise it only has to start moving, not to arrive.
 5. **On persistent failure**, if escalation is enabled and its cooldown
    has elapsed: runs the configured recovery action, arms the cooldown,
    waits `escalation_replay_delay` seconds, then replays the original
-   command once more.
+   command once more. Other entities of the rule that fail in the meantime
+   wait for that same recovery and are replayed after it too.
 6. **Notifies** you (persistent notification and/or a `notify.*` service)
    with what was expected vs. what was actually observed.
 
@@ -77,7 +85,7 @@ flowchart TD
     I -->|no| J{"Retries left?"}
     J -->|yes| K["Re-issue the command<br/>delay grows per backoff mode"]
     K --> F
-    J -->|no| L{"Escalation on,<br/>cooldown elapsed?"}
+    J -->|no| L{"Escalation on, and cooldown elapsed<br/>or recovery under way?"}
     L -->|no| FAIL["failed"]
     L -->|yes| M["Run the recovery action"]
     M --> N{"Verify it?"}
@@ -116,18 +124,21 @@ replayed after it. Several rules matching the same call each run
 independently.
 
 A command that sets the entity's state — `turn_on`, `turn_off`, `toggle`,
-`open_cover`, `lock`, ... — cancels the checks of **every** rule watching
-that entity, not only of the rules that watch that service: a rule
+`open_cover`, `lock`, ... — or that stops or repositions a cover or valve
+(`stop_cover`, `set_cover_position`, `stop_valve`, `set_valve_position`)
+cancels the checks of **every** rule watching that entity, not only of the rules that watch that service: a rule
 limited to `light.turn_on` drops its check when the light is turned off,
 rather than reporting it as failing and switching it back on. A call that
-only adjusts the entity (`set_temperature`, `set_cover_position`, ...)
+only adjusts the entity (`set_temperature`, `set_humidity`, ...)
 cancels only the checks of rules that watch it.
 
 ### Anti-loop protection
 
 Every command Action Control re-issues (a retry, the escalation action
 itself, or the post-escalation replay) carries its own freshly created
-Home Assistant `Context`, remembered internally for 120 seconds. The event
+Home Assistant `Context`, remembered internally for 120 seconds — and, for
+the escalation action, for as long as it runs plus 120 seconds, so it may
+include long delays. The event
 listener recognizes and ignores any `call_service` event carrying one of
 these self-issued contexts *before* any processing — this is what prevents
 a retry from re-triggering the same or another rule, with no guard entity
@@ -223,7 +234,7 @@ flight and resets the status sensors to `idle`.
 | Domains | One or more domains this rule watches (e.g. `light`, `switch`, `cover`). Required. The picker lists the domains currently present in your instance, translated, and also accepts a domain typed by hand. |
 | Services | Services within those domains to watch (e.g. `turn_on`). Suggestions cover every service of the chosen domains. Leave empty to watch every service in those domains. |
 | Entity ID pattern | Optional glob pattern (e.g. `cover.volet_*`) the `entity_id` must match. Case-sensitive. |
-| Friendly name pattern | Optional glob pattern matched against the entity's name, case-insensitively. |
+| Friendly name pattern | Optional glob pattern matched against the entity's own name or the name shown in the UI (device name included), case-insensitively. |
 | Areas / Labels / Devices | Optional filters — an entity matches if it (or its device) belongs to one of the selected areas/labels/devices. |
 | Exclude some entities or devices | Off skips the **Exclusion** section entirely; unticking it on an existing rule also clears what that rule excluded. |
 
@@ -303,7 +314,9 @@ Only asked for when *Run a recovery action* is ticked.
 
 The cooldown is armed *before* the recovery action runs, and it survives a
 restart, so entities failing at the same moment cannot fire the action
-several times over. Escalation enabled without a configured action does
+several times over: they wait for the one under way, then each replays its
+own command. An entity failing once it is over, during the cooldown, is
+reported as `failed`. Escalation enabled without a configured action does
 nothing and is logged as a warning.
 
 ### Recovery check
@@ -356,7 +369,7 @@ next status update comes from the next command on that entity.
 | `vacuum.stop` | `idle` |
 | `vacuum.return_to_base` | `returning` or `docked` |
 | `media_player.turn_on` | `on`, `idle`, `playing`, `paused` or `buffering` (deliberately permissive: a player can skip straight from "turning on" to any of these) |
-| `media_player.turn_off` | `off` |
+| `media_player.turn_off` | `off` or `standby` |
 | `media_player.media_play` | `playing` or `buffering` |
 | `media_player.media_pause` | `paused` |
 | `media_player.media_stop` | `idle` |
@@ -452,6 +465,12 @@ attributes: a light that is off has no brightness to compare.
 
 - Numbers: match when `|expected − actual| ≤ tolerance` (tolerance `0`
   unless configured).
+- A number written as text in the call (`brightness: "200"`) is compared as
+  a number.
+- A fan's `percentage` also matches the speed just below or just above the
+  request when the fan has no such speed: 50 % sent to a three-speed fan
+  lands on 33 or 66 depending on its integration (`percentage_step` tells
+  which speeds exist).
 - Lists/tuples (`rgb_color`, `hs_color`, ...): compared element by element
   with the same tolerance; different lengths never match.
 - `xy_color` is compared by distance, and never more strictly than
@@ -733,9 +752,8 @@ for instance.
 - **Editing rules reloads the integration**, which cancels in-flight
   checks and resets the sensors to `idle`.
 - **A recovery action already running is not interrupted** by a newer
-  command on the same entity: it finishes, and only then does the new
-  check get its (rule, entity) slot. The old command is not replayed after
-  it.
+  command on the same entity: it finishes in the background while the new
+  command is being checked. The old command is not replayed after it.
 - **Only commands issued as service calls are seen.** A physical switch
   press, or a remote bound straight to the bulb, is invisible — the entity
   moves, the check knows nothing about it, and reports the mismatch as a

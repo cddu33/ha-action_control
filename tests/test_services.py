@@ -1,157 +1,84 @@
-"""Tests for the run_rule and reset_escalation_cooldown services."""
+"""Tests for the services: run_rule and the two resets."""
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
-from homeassistant.core import ServiceCall
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import entity_registry as er
 
-from custom_components.action_control.const import DATA_ENGINE, DOMAIN
-from tests.conftest import make_cover_rule, make_entry, make_light_rule
+from custom_components.action_control.const import DOMAIN
+from custom_components.action_control.models import RuleStatus
+from tests.conftest import make_light_rule, record, rule_sensor, setup_rule
 
-
-async def _setup(hass, entry):
-    entry.add_to_hass(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    return hass.data[DOMAIN][entry.entry_id][DATA_ENGINE]
+LIGHT = "light.kitchen"
 
 
-def _rule_sensor_entity_id(hass, entry, rule_id: str) -> str:
-    return er.async_get(hass).async_get_entity_id(
-        "sensor", DOMAIN, f"{entry.entry_id}_{rule_id}"
-    )
-
-
-async def test_run_rule_uses_the_rule_s_default_service(hass):
-    rule = make_light_rule()
-    entry = make_entry(rule)
-    engine = await _setup(hass, entry)
-    rule_sensor = _rule_sensor_entity_id(hass, entry, rule.rule_id)
-
-    hass.states.async_set("light.kitchen", "off")
-    calls: list[ServiceCall] = []
-
-    async def _turn_on(call: ServiceCall) -> None:
-        calls.append(call)
-        hass.states.async_set("light.kitchen", "on", {"brightness": call.data.get("brightness")})
-
-    hass.services.async_register("light", "turn_on", _turn_on)
-
+async def _call(hass: HomeAssistant, service: str, sensor: str, **data: Any) -> None:
     await hass.services.async_call(
-        DOMAIN,
-        "run_rule",
-        {
-            "rule_sensor": rule_sensor,
-            "entity_id": "light.kitchen",
-            "service_data": {"brightness": 150},
-        },
-        blocking=True,
+        DOMAIN, service, {"rule_sensor": sensor, **data}, blocking=True
     )
     await hass.async_block_till_done()
 
-    assert len(calls) == 1
-    assert calls[0].data.get("brightness") == 150
-    assert engine.rule_status[rule.rule_id].status.value == "ok"
 
-
-async def test_run_rule_can_override_the_service(hass):
+@pytest.mark.parametrize(
+    ("service_data", "service", "passed_on"),
+    [
+        ({"brightness": 150}, "turn_on", {"brightness": 150}),  # the rule's first one
+        ({"service": "toggle"}, "toggle", {}),
+    ],
+)
+async def test_run_rule_issues_the_call_and_verifies_it(hass, service_data, service, passed_on):
     rule = make_light_rule()
-    entry = make_entry(rule)
-    await _setup(hass, entry)
-    rule_sensor = _rule_sensor_entity_id(hass, entry, rule.rule_id)
-
-    hass.states.async_set("light.kitchen", "on")
-    toggled: list[ServiceCall] = []
-
-    async def _toggle(call: ServiceCall) -> None:
-        toggled.append(call)
-        current = hass.states.get("light.kitchen")
-        hass.states.async_set("light.kitchen", "off" if current.state == "on" else "on")
-
-    hass.services.async_register("light", "turn_on", lambda call: None)
-    hass.services.async_register("light", "toggle", _toggle)
-
-    await hass.services.async_call(
-        DOMAIN,
-        "run_rule",
-        {
-            "rule_sensor": rule_sensor,
-            "entity_id": "light.kitchen",
-            "service_data": {"service": "toggle"},
-        },
-        blocking=True,
+    engine = await setup_rule(hass, rule)
+    hass.states.async_set(LIGHT, "off")
+    calls = record(
+        hass, "light", service, lambda call: hass.states.async_set(LIGHT, "on", passed_on)
     )
-    await hass.async_block_till_done()
 
-    assert len(toggled) == 1
+    await _call(
+        hass,
+        "run_rule",
+        rule_sensor(hass, engine, rule),
+        entity_id=LIGHT,
+        service_data=service_data,
+    )
+
+    assert [dict(call.data) for call in calls] == [{"entity_id": LIGHT, **passed_on}]
+    assert engine.rule_status[rule.rule_id].status is RuleStatus.OK
 
 
-async def test_run_rule_rejects_entity_outside_rule_domains(hass):
-    rule = make_light_rule()
-    entry = make_entry(rule)
-    await _setup(hass, entry)
-    rule_sensor = _rule_sensor_entity_id(hass, entry, rule.rule_id)
+@pytest.mark.parametrize(
+    ("services", "sensor", "entity_id", "message"),
+    [
+        (["turn_on"], None, "switch.garage", "domains"),
+        (["turn_on"], "sensor.not_a_rule", LIGHT, "not an Action Control rule sensor"),
+        ([], None, LIGHT, "no configured service"),
+    ],
+)
+async def test_run_rule_rejects_what_it_cannot_run(hass, services, sensor, entity_id, message):
+    rule = make_light_rule(services=services)
+    engine = await setup_rule(hass, rule)
 
-    hass.states.async_set("switch.garage", "off")
-
-    with pytest.raises(ServiceValidationError):
-        await hass.services.async_call(
-            DOMAIN,
-            "run_rule",
-            {"rule_sensor": rule_sensor, "entity_id": "switch.garage"},
-            blocking=True,
+    with pytest.raises(ServiceValidationError, match=message):
+        await _call(
+            hass, "run_rule", sensor or rule_sensor(hass, engine, rule), entity_id=entity_id
         )
 
 
-async def test_run_rule_rejects_a_sensor_that_is_not_a_rule(hass):
+async def test_resets(hass):
     rule = make_light_rule()
-    entry = make_entry(rule)
-    await _setup(hass, entry)
-
-    with pytest.raises(ServiceValidationError):
-        await hass.services.async_call(
-            DOMAIN,
-            "run_rule",
-            {"rule_sensor": "sensor.not_a_rule", "entity_id": "light.kitchen"},
-            blocking=True,
-        )
-
-
-async def test_reset_escalation_cooldown(hass):
-    rule = make_cover_rule()
-    entry = make_entry(rule)
-    engine = await _setup(hass, entry)
-    rule_sensor = _rule_sensor_entity_id(hass, entry, rule.rule_id)
-
+    engine = await setup_rule(hass, rule)
+    sensor = rule_sensor(hass, engine, rule)
     engine.arm_escalation_cooldown(rule.rule_id, 300)
-    assert not engine.escalation_ready(rule.rule_id)
-
-    await hass.services.async_call(
-        DOMAIN,
-        "reset_escalation_cooldown",
-        {"rule_sensor": rule_sensor},
-        blocking=True,
-    )
+    engine.count_retry(rule.rule_id, LIGHT)
     await hass.async_block_till_done()
+    assert hass.states.get(sensor).attributes["retry_count"] == 1
 
+    await _call(hass, "reset_escalation_cooldown", sensor)
     assert engine.escalation_ready(rule.rule_id)
+    assert engine.retry_counts  # one reset leaves the other alone
 
-
-async def test_reset_retry_count(hass):
-    rule = make_cover_rule()
-    entry = make_entry(rule)
-    engine = await _setup(hass, entry)
-    rule_sensor = _rule_sensor_entity_id(hass, entry, rule.rule_id)
-
-    engine.count_retry(rule.rule_id, "cover.volet_salon")
-    await hass.async_block_till_done()
-    assert hass.states.get(rule_sensor).attributes["retry_count"] == 1
-
-    await hass.services.async_call(
-        DOMAIN, "reset_retry_count", {"rule_sensor": rule_sensor}, blocking=True
-    )
-    await hass.async_block_till_done()
-
+    await _call(hass, "reset_retry_count", sensor)
     assert engine.retry_counts == {}
-    assert hass.states.get(rule_sensor).attributes["retry_count"] == 0
+    assert hass.states.get(sensor).attributes["retry_count"] == 0

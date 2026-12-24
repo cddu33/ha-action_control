@@ -8,12 +8,11 @@ fragile external guard-switch pattern from the original automations.
 """
 from __future__ import annotations
 
-from homeassistant.const import EVENT_CALL_SERVICE
-from homeassistant.core import Context, Event
+import pytest
+from homeassistant.core import Context
 
 from custom_components.action_control.context_registry import SelfIssuedContexts
-from custom_components.action_control.coordinator import ActionControlEngine
-from tests.conftest import make_light_rule
+from tests.conftest import command, make_light_rule, record, setup_rule
 
 
 def test_self_issued_context_is_recognized():
@@ -41,65 +40,56 @@ def test_context_expires_after_ttl(monkeypatch):
     assert not registry.is_self_issued(ctx.id)
 
 
-class _FakeEntry:
-    def __init__(self, options):
-        self.options = options
-        self.entry_id = "test_entry"
-
-
-async def test_self_issued_event_does_not_spawn_a_task(hass):
+@pytest.mark.parametrize("self_issued", [True, False])
+async def test_only_calls_that_are_not_ours_start_a_run(hass, self_issued):
     rule = make_light_rule()
-    entry = _FakeEntry(
-        {"rules": {rule.rule_id: rule.to_dict()}, "global": {"enabled": True}}
-    )
-    engine = ActionControlEngine(hass, entry)
+    engine = await setup_rule(hass, rule)
+    hass.states.async_set("light.kitchen", "off")
+    record(hass, "light", "turn_on")
+    context = engine.contexts.new_context() if self_issued else Context()
 
-    ctx = engine.contexts.new_context()
-    event = Event(
-        EVENT_CALL_SERVICE,
-        {
-            "domain": "light",
-            "service": "turn_on",
-            "service_data": {"entity_id": "light.kitchen", "brightness": 200},
-        },
-        context=ctx,
+    await hass.services.async_call(
+        "light", "turn_on", {"entity_id": "light.kitchen"}, context=context
     )
-
-    engine._handle_call_service(event)  # noqa: SLF001 - testing the listener directly
     await hass.async_block_till_done()
 
-    assert len(engine._tasks) == 0  # noqa: SLF001
+    assert bool(engine.rule_status) is not self_issued
 
 
-async def test_user_issued_event_does_spawn_a_task(hass, monkeypatch):
-    rule = make_light_rule()
-    entry = _FakeEntry(
-        {"rules": {rule.rule_id: rule.to_dict()}, "global": {"enabled": True}}
+def test_held_context_outlives_the_ttl_until_released():
+    registry = SelfIssuedContexts(ttl=0)
+    with registry.hold() as ctx:
+        assert registry.is_self_issued(ctx.id)
+    assert not registry.is_self_issued(ctx.id)
+
+    registry = SelfIssuedContexts(ttl=60)
+    with registry.hold() as ctx:
+        pass
+    assert registry.is_self_issued(ctx.id)
+
+
+async def test_recovery_action_longer_than_the_ttl_is_not_watched(hass):
+    rule = make_light_rule(
+        domains=["light", "switch"],
+        services=[],
+        retries=0,
+        notify_persistent=False,
+        escalation_enabled=True,
+        escalation_replay_delay=0,
+        escalation_action=[
+            {"delay": {"milliseconds": 100}},
+            {"action": "switch.turn_on", "target": {"entity_id": "switch.gateway"}},
+        ],
     )
-    engine = ActionControlEngine(hass, entry)
-    hass.states.async_set("light.kitchen", "on", {"brightness": 200, "rgb_color": [1, 1, 1]})
+    engine = await setup_rule(hass, rule)
+    engine.contexts._ttl = 0.02
+    hass.states.async_set("light.a", "off")
+    hass.states.async_set("switch.gateway", "off")
+    gateway_calls = record(hass, "switch", "turn_on")
+    record(hass, "light", "turn_on")
 
-    dispatched = []
+    await command(hass, "light.a", "turn_on")
 
-    async def _fake_watchdog(*args, **kwargs):
-        dispatched.append(args)
-
-    monkeypatch.setattr(
-        "custom_components.action_control.coordinator.watchdog.async_run_watchdog",
-        _fake_watchdog,
-    )
-
-    event = Event(
-        EVENT_CALL_SERVICE,
-        {
-            "domain": "light",
-            "service": "turn_on",
-            "service_data": {"entity_id": "light.kitchen", "brightness": 200},
-        },
-        context=Context(),
-    )
-
-    engine._handle_call_service(event)  # noqa: SLF001
-    await hass.async_block_till_done()
-
-    assert dispatched, "a non-self-issued event should trigger rule dispatch"
+    assert len(gateway_calls) == 1
+    assert engine.rule_status[rule.rule_id].entity_id == "light.a"
+    assert (rule.rule_id, "switch.gateway") not in engine._run_tokens
